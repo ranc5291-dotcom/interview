@@ -1,0 +1,1256 @@
+"use client";
+
+import { useState, use, useEffect, useRef, useCallback } from "react";
+import { Button } from "@/components/ui/button";
+import { Mic, MicOff, PhoneOff, Code, MessageSquare, Send, Loader2, Volume2, VolumeX, Camera, CameraOff, Square } from "lucide-react";
+import type { InterviewState, AnswerEvaluation } from "@/lib/interview/engine";
+import { getActiveQuestion, getStarterTemplateForLanguage } from "@/lib/interview/question-bank";
+import { formatTextForSpeech, splitTextIntoSpeechChunks, pickBestEnglishVoice } from "@/lib/interview/speech-pronunciation";
+import { CodeEditorPanel } from "@/components/interview/CodeEditorPanel";
+import { QuestionPanel } from "@/components/interview/QuestionPanel";
+import { InterviewAvatar } from "@/components/interview/InterviewAvatar";
+import { InterviewStartupDialog } from "@/components/interview/InterviewStartupDialog";
+import { useVoiceRecorder } from "@/hooks/useVoiceRecorder";
+
+interface Message { role: "ai" | "user"; content: string; }
+
+const DEFAULT_CODE_BY_LANG: Record<string, string> = {
+  javascript: `// JavaScript / Node.js
+function solution() {
+  console.log("Ready to code.");
+}
+
+solution();`,
+  python: `# Python 3
+def solution():
+    # Write your solution here
+    print("Ready to code.")
+
+if __name__ == "__main__":
+    solution()`,
+  typescript: `// TypeScript
+function solution(): void {
+  console.log("Ready to code.");
+}
+
+solution();`,
+  cpp: `// C++
+#include <iostream>
+#include <vector>
+#include <string>
+
+int main() {
+    std::cout << "Ready to code." << std::endl;
+    return 0;
+}`,
+  java: `// Java
+class Main {
+    public static void main(String[] args) {
+        System.out.println("Ready to code.");
+    }
+}`,
+  c: `#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int main(void) {
+    printf("Ready to code.\\n");
+    return 0;
+}`,
+  sql: `-- Database Schema available:
+-- employees(id, name, salary, department_id, manager_id, hire_date)
+-- departments(id, name, location)
+-- customers(id, name, email, country)
+-- orders(id, customer_id, order_date, amount, status)
+
+SELECT * FROM employees LIMIT 5;`,
+  go: `package main
+
+import "fmt"
+
+func main() {
+    fmt.Println("Ready to code.")
+}`,
+  rust: `fn main() {
+    println!("Ready to code.");
+}`,
+  csharp: `using System;
+
+class Program {
+    static void Main() {
+        Console.WriteLine("Ready to code.");
+    }
+}`,
+};
+
+export default function InterviewRoomPage({ params }: { params: Promise<{ id: string }> }) {
+  const { id } = use(params);
+
+  // Config from sessionStorage
+  const [interviewConfig, setInterviewConfig] = useState<Record<string, unknown>>({});
+
+  // Conversation state
+  const [messages, setMessages] = useState<Message[]>([]);
+  const [inputValue, setInputValue] = useState("");
+  const [isLoading, setIsLoading] = useState(false);
+  const [isInitializing, setIsInitializing] = useState(true);
+  const [interviewState, setInterviewState] = useState<InterviewState | null>(null);
+  const [lastEvaluation, setLastEvaluation] = useState<AnswerEvaluation | null>(null);
+  const [phase, setPhase] = useState("greeting");
+  const [view, setView] = useState<"chat" | "code">("chat");
+  const [timeLeft, setTimeLeft] = useState(30 * 60);
+
+  // Voice & Audio state
+  const [isTtsEnabled, setIsTtsEnabled] = useState(true);
+  const [voiceError, setVoiceError] = useState<string | null>(null);
+  const [chatError, setChatError] = useState<string | null>(null);
+  const [isAutoMode, setIsAutoMode] = useState(true); // Hands-Free default ON
+
+  // Camera state
+  const [isCameraOn, setIsCameraOn] = useState(false);
+  const [cameraError, setCameraError] = useState<string | null>(null);
+
+  // Code editor state
+  const [selectedLanguage, setSelectedLanguage] = useState("javascript");
+  const [codeContent, setCodeContent] = useState(DEFAULT_CODE_BY_LANG.javascript);
+  const [isCodeRunning, setIsCodeRunning] = useState(false);
+  const [codeOutput, setCodeOutput] = useState("> Press 'Run Code' to execute your solution...");
+  const [codeStatus, setCodeStatus] = useState<"idle" | "success" | "error">("idle");
+  const [sqlTableData, setSqlTableData] = useState<{ columns: string[]; values: any[][]; rowCount: number } | null>(null);
+  const [showFloatingAvatar, setShowFloatingAvatar] = useState(true);
+
+  // Avatar state: idle | thinking | speaking | listening
+  const [avatarState, setAvatarState] = useState<"idle" | "thinking" | "speaking" | "listening">("idle");
+
+  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const screenStreamRef = useRef<MediaStream | null>(null);
+  const screenVideoRef = useRef<HTMLVideoElement | null>(null);
+  const screenContextRef = useRef<string | null>(null);
+
+  const [showStartupDialog, setShowStartupDialog] = useState(true);
+  const [sessionReady, setSessionReady] = useState(false);
+  const [screenShareActive, setScreenShareActive] = useState(false);
+  const [isAnalyzingScreen, setIsAnalyzingScreen] = useState(false);
+  const [lastScreenAnalysis, setLastScreenAnalysis] = useState<string | null>(null);
+
+  // Always-fresh refs to eliminate stale closures inside voice & TTS callbacks
+  const interviewStateRef = useRef<InterviewState | null>(null);
+  const inputValueRef = useRef("");
+  const selectedLanguageRef = useRef("javascript");
+  const isAutoModeRef = useRef(true);
+  const isAiSpeakingRef = useRef(false);
+  const isLoadingRef = useRef(false);
+  const isTtsRef = useRef(true);
+  const hasInitializedRef = useRef(false);
+  const sendMessageRef = useRef<(overrideText?: string) => Promise<void>>(async () => {});
+  const startVoiceRef = useRef<() => Promise<void>>(async () => {});
+  const cancelVoiceRef = useRef<() => void>(() => {});
+
+  useEffect(() => { interviewStateRef.current = interviewState; }, [interviewState]);
+  useEffect(() => { inputValueRef.current = inputValue; }, [inputValue]);
+  useEffect(() => { selectedLanguageRef.current = selectedLanguage; }, [selectedLanguage]);
+  useEffect(() => { isTtsRef.current = isTtsEnabled; }, [isTtsEnabled]);
+  useEffect(() => { isLoadingRef.current = isLoading; }, [isLoading]);
+  useEffect(() => { isAutoModeRef.current = isAutoMode; }, [isAutoMode]);
+
+  const voiceRecorder = useVoiceRecorder({
+    topic: (interviewConfig.topic as string) || "software engineering",
+    autoStopOnSilence: isAutoMode,
+    silenceMs: 2200,
+    onTranscript: (text) => {
+      if (text) {
+        setVoiceError(null);
+        setInputValue(text);
+        if (isAutoModeRef.current) {
+          void sendMessageRef.current(text);
+        }
+      } else if (isAutoModeRef.current && !isAiSpeakingRef.current && !isLoadingRef.current) {
+        // Silent clip / dropped noise — re-arm listener smoothly
+        setTimeout(() => {
+          if (isAutoModeRef.current && !isAiSpeakingRef.current && !isLoadingRef.current) {
+            void startVoiceRef.current();
+          }
+        }, 300);
+      }
+    },
+    onError: (msg) => {
+      setVoiceError(msg);
+      // Pause auto loop on permission/hardware errors so we don't spam alerts
+      if (/permission|denied|no microphone|not supported/i.test(msg)) {
+        setIsAutoMode(false);
+        isAutoModeRef.current = false;
+      }
+    },
+  });
+
+  const {
+    isRecording,
+    isTranscribing,
+    hasDetectedSpeech,
+    audioLevel,
+    start: startVoice,
+    stopAndTranscribe: stopVoiceAndSend,
+    cancel: cancelVoice,
+  } = voiceRecorder;
+
+  useEffect(() => { startVoiceRef.current = startVoice; }, [startVoice]);
+  useEffect(() => { cancelVoiceRef.current = cancelVoice; }, [cancelVoice]);
+
+  // Keep avatar synced with voice recorder state when AI isn't speaking/thinking
+  useEffect(() => {
+    if (isAiSpeakingRef.current || isLoadingRef.current) return;
+    if (isRecording) setAvatarState("listening");
+    else if (isTranscribing) setAvatarState("thinking");
+    else setAvatarState((prev) => (prev === "listening" ? "idle" : prev));
+  }, [isRecording, isTranscribing]);
+
+  // Auto-scroll
+  useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
+
+  // Countdown Timer
+  useEffect(() => {
+    const timer = setInterval(() => setTimeLeft(t => Math.max(0, t - 1)), 1000);
+    return () => clearInterval(timer);
+  }, []);
+
+  // Load configuration from sessionStorage
+  useEffect(() => {
+    const stored = sessionStorage.getItem(`interview_config_${id}`);
+    if (stored) {
+      try {
+        const parsed = JSON.parse(stored);
+        setInterviewConfig(parsed);
+        const dur = parseInt(parsed.durationMinutes || parsed.duration || "30");
+        setTimeLeft(dur * 60);
+
+        // Set default programming language — ALWAYS prefer the candidate's explicit choice
+        const topic = (parsed.topic || '').toLowerCase();
+        const mode = (parsed.mode || '').toLowerCase();
+        let lang = parsed.programmingLanguage ? String(parsed.programmingLanguage).toLowerCase() : '';
+        if (!lang) {
+          if (topic.includes('sql') || mode === 'sql') lang = 'sql';
+          else if (topic.includes('python')) lang = 'python';
+          else if (topic.includes('cpp') || topic.includes('c++')) lang = 'cpp';
+          else if (topic === 'c' || topic.startsWith('c ') || topic.includes(' c ')) lang = 'c';
+          else if (topic.includes('java') && !topic.includes('script')) lang = 'java';
+          else if (topic.includes('typescript')) lang = 'typescript';
+          else if (topic.includes('golang') || topic === 'go') lang = 'go';
+          else if (topic.includes('rust')) lang = 'rust';
+          else if (topic.includes('c#') || topic.includes('csharp')) lang = 'csharp';
+          else lang = 'javascript';
+        }
+
+        setSelectedLanguage(lang);
+        if (DEFAULT_CODE_BY_LANG[lang]) {
+          setCodeContent(DEFAULT_CODE_BY_LANG[lang]);
+        }
+      } catch (e) {
+        console.error("Config parse error:", e);
+      }
+    }
+  }, [id]);
+
+  // --- TTS Function with Pronunciation Normalization & Sentence Chunking ---
+
+  const speak = useCallback((text: string) => {
+    const cleanText = formatTextForSpeech(text);
+    if (!cleanText || !isTtsRef.current || typeof window === "undefined" || !("speechSynthesis" in window)) {
+      if (isAutoModeRef.current && !isLoadingRef.current) {
+        setTimeout(() => {
+          if (isAutoModeRef.current && !isLoadingRef.current && !isAiSpeakingRef.current) {
+            void startVoiceRef.current();
+          }
+        }, 350);
+      }
+      return;
+    }
+
+    window.speechSynthesis.cancel();
+    // Stop recording while AI speaks to avoid echo feedback
+    cancelVoiceRef.current();
+
+    const chunks = splitTextIntoSpeechChunks(cleanText, 220);
+    const preferredVoice = pickBestEnglishVoice(window.speechSynthesis.getVoices());
+    let chunkIndex = 0;
+
+    const handleAllDone = () => {
+      isAiSpeakingRef.current = false;
+      setAvatarState("idle");
+
+      // Auto-reactivate Whisper microphone for candidate when AI finishes speaking
+      if (isAutoModeRef.current && !isLoadingRef.current) {
+        setTimeout(() => {
+          if (isAutoModeRef.current && !isLoadingRef.current && !isAiSpeakingRef.current) {
+            void startVoiceRef.current();
+          }
+        }, 400);
+      }
+    };
+
+    const speakNextChunk = () => {
+      if (!isTtsRef.current || chunkIndex >= chunks.length) {
+        handleAllDone();
+        return;
+      }
+
+      const utterance = new SpeechSynthesisUtterance(chunks[chunkIndex]);
+      utterance.lang = "en-US";
+      utterance.rate = 0.96; // Slightly measured pace for clear spelling & technical terms
+      utterance.pitch = 1.0;
+      if (preferredVoice) utterance.voice = preferredVoice;
+
+      utterance.onstart = () => {
+        isAiSpeakingRef.current = true;
+        setAvatarState("speaking");
+      };
+
+      utterance.onend = () => {
+        chunkIndex += 1;
+        if (chunkIndex < chunks.length) {
+          speakNextChunk();
+        } else {
+          handleAllDone();
+        }
+      };
+
+      utterance.onerror = () => {
+        handleAllDone();
+      };
+
+      window.speechSynthesis.speak(utterance);
+    };
+
+    speakNextChunk();
+  }, []);
+
+  // --- Send Message (always reads fresh interviewStateRef!) ---
+
+  const sendMessage = useCallback(async (overrideText?: string) => {
+    const content = (overrideText ?? inputValueRef.current).trim();
+    if (!content || isLoadingRef.current) return;
+
+    const currentState = interviewStateRef.current;
+    if (!currentState) {
+      setChatError("Interview session is still initializing — please wait a second and try again.");
+      return;
+    }
+
+    setInputValue("");
+    setChatError(null);
+    setIsLoading(true);
+    isLoadingRef.current = true;
+    setAvatarState("thinking");
+
+    // Cancel speech and stop active listening during API call
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    isAiSpeakingRef.current = false;
+    cancelVoiceRef.current();
+
+    setMessages(prev => [...prev, { role: "user", content }]);
+
+    let aiReplySpoken = false;
+    try {
+      const res = await fetch("/api/interview/chat", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          message: content,
+          state: currentState,
+          screenContext: screenContextRef.current ?? undefined,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+
+      if (res.ok && data.response && data.state) {
+        interviewStateRef.current = data.state;
+        setInterviewState(data.state);
+        setPhase(data.phase || data.state.phase || "technical");
+        if (data.state.config?.programmingLanguage) {
+          const nextLang = String(data.state.config.programmingLanguage).toLowerCase();
+          if (nextLang !== selectedLanguageRef.current && DEFAULT_CODE_BY_LANG[nextLang]) {
+            selectedLanguageRef.current = nextLang;
+            setSelectedLanguage(nextLang);
+            const activeQ = getActiveQuestion(data.state.questionPlan, data.state.currentQuestionIndex);
+            setCodeContent(activeQ ? getStarterTemplateForLanguage(activeQ, nextLang) : DEFAULT_CODE_BY_LANG[nextLang]);
+          }
+        }
+        if (data.evaluation) setLastEvaluation(data.evaluation);
+        setMessages(prev => [...prev, { role: "ai", content: data.response }]);
+        aiReplySpoken = true;
+        isLoadingRef.current = false;
+        setIsLoading(false);
+        speak(data.response);
+      } else {
+        setChatError(data.error || "Could not get a response from the AI interviewer. Please try again.");
+        setMessages(prev => [...prev, { role: "ai", content: "Sorry, I hit an error processing your last message. Please resend it and I'll jump right back in." }]);
+      }
+    } catch (err) {
+      console.error("Chat send error:", err);
+      setChatError("Network error while contacting the AI interviewer.");
+      setMessages(prev => [...prev, { role: "ai", content: "I had a brief connection issue. Could you resend your last message?" }]);
+    } finally {
+      if (!aiReplySpoken) {
+        isLoadingRef.current = false;
+        setIsLoading(false);
+        setAvatarState("idle");
+        if (isAutoModeRef.current) {
+          setTimeout(() => {
+            if (isAutoModeRef.current && !isAiSpeakingRef.current && !isLoadingRef.current) {
+              void startVoiceRef.current();
+            }
+          }, 500);
+        }
+      }
+    }
+  }, [speak]);
+
+  useEffect(() => { sendMessageRef.current = sendMessage; }, [sendMessage]);
+
+  // Manual Mic Toggle
+  const toggleRecording = useCallback(() => {
+    if (isRecording) {
+      // Stop recording and immediately transcribe with Whisper
+      stopVoiceAndSend();
+      return;
+    }
+
+    if (isAutoMode) {
+      // Pause hands-free mode
+      setIsAutoMode(false);
+      isAutoModeRef.current = false;
+      cancelVoiceRef.current();
+      setAvatarState("idle");
+    } else {
+      // Enable hands-free mode and start listening immediately
+      setIsAutoMode(true);
+      isAutoModeRef.current = true;
+      setVoiceError(null);
+      if (isAiSpeakingRef.current) {
+        window.speechSynthesis?.cancel();
+        isAiSpeakingRef.current = false;
+      }
+      void startVoiceRef.current();
+    }
+  }, [isAutoMode, isRecording, stopVoiceAndSend]);
+
+  // --- Initial Interview Startup ---
+
+  // Load language-matched starter code when active question index changes (NEVER overwrite candidate's language except for SQL questions)
+  useEffect(() => {
+    if (!interviewState?.questionPlan?.length) return;
+    const q = getActiveQuestion(
+      interviewState.questionPlan,
+      interviewState.currentQuestionIndex
+    );
+    if (!q) return;
+
+    const targetLang = q.type === "sql" ? "sql" : selectedLanguage;
+    if (q.type === "sql" && selectedLanguage !== "sql") {
+      setSelectedLanguage("sql");
+    }
+    if (q.type === "coding" || q.type === "sql") {
+      setCodeContent(getStarterTemplateForLanguage(q, targetLang));
+      setView("code");
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    interviewState?.currentQuestionIndex,
+    interviewState?.questionPlan,
+  ]);
+
+  const captureScreenFrame = useCallback(async (): Promise<string | null> => {
+    const video = screenVideoRef.current;
+    if (!video || video.readyState < 2) return null;
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.min(video.videoWidth, 1280);
+    canvas.height = Math.min(video.videoHeight, 720);
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const dataUrl = canvas.toDataURL("image/jpeg", 0.72);
+    return dataUrl.split(",")[1] ?? null;
+  }, []);
+
+  const startScreenShare = useCallback(async () => {
+    try {
+      const stream = await navigator.mediaDevices.getDisplayMedia({
+        video: { displaySurface: "monitor" } as MediaTrackConstraints,
+        audio: false,
+      });
+      screenStreamRef.current = stream;
+      setScreenShareActive(true);
+      const video = document.createElement("video");
+      video.srcObject = stream;
+      video.muted = true;
+      video.playsInline = true;
+      await video.play();
+      screenVideoRef.current = video;
+      stream.getVideoTracks()[0]?.addEventListener("ended", () => {
+        setScreenShareActive(false);
+        screenStreamRef.current = null;
+        screenVideoRef.current = null;
+      });
+    } catch (err) {
+      console.error("Screen share error:", err);
+      setCameraError("Screen share was denied. Allow screen sharing to use the coding workspace.");
+    }
+  }, []);
+
+  const analyzeScreen = useCallback(async () => {
+    setIsAnalyzingScreen(true);
+    try {
+      const b64 = await captureScreenFrame();
+      if (!b64) throw new Error("No frame");
+      const active = interviewState
+        ? getActiveQuestion(
+            interviewState.questionPlan,
+            interviewState.currentQuestionIndex
+          )
+        : null;
+      const res = await fetch("/api/interview/analyze-screen", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          imageBase64: b64,
+          topic: (interviewConfig.topic as string) || "Technical",
+          currentQuestion: active?.displayText ?? interviewState?.currentQuestion,
+        }),
+      });
+      const data = await res.json();
+      if (data.analysis) {
+        setLastScreenAnalysis(data.analysis);
+        screenContextRef.current = data.analysis;
+        setMessages((prev) => [
+          ...prev,
+          {
+            role: "ai",
+            content: `Screen observation:\n${data.analysis}`,
+          },
+        ]);
+        speak(`I reviewed your screen. ${data.analysis.split("\n")[0]}`);
+      }
+    } catch (e) {
+      console.error(e);
+    } finally {
+      setIsAnalyzingScreen(false);
+    }
+  }, [captureScreenFrame, interviewConfig.topic, interviewState, speak]);
+
+  const beginInterviewSession = useCallback(async () => {
+    setShowStartupDialog(false);
+    setSessionReady(true);
+    if (!isCameraOn) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 360 } },
+          audio: false,
+        });
+        streamRef.current = stream;
+        setIsCameraOn(true);
+        setCameraError(null);
+      } catch {
+        setCameraError("Camera access denied — you can still continue with mic and chat.");
+      }
+    }
+  }, [isCameraOn]);
+
+  useEffect(() => {
+    if (!sessionReady || hasInitializedRef.current) return;
+    hasInitializedRef.current = true;
+    const init = async () => {
+      setIsInitializing(true);
+      setChatError(null);
+      setAvatarState("thinking");
+
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
+      }
+
+      try {
+        const stored = sessionStorage.getItem(`interview_config_${id}`);
+        const config = stored ? JSON.parse(stored) : {};
+
+        const res = await fetch("/api/interview/start", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            topic: config.topic || "Node.js",
+            difficulty: config.difficulty || "intermediate",
+            durationMinutes: parseInt(config.durationMinutes || config.duration || "30"),
+            mode: config.mode || "technical",
+            programmingLanguage: config.programmingLanguage,
+            resumeText: config.resumeText,
+            structuredResume: config.structuredResume,
+            jobDescription: config.jobDescription,
+            focusSections: config.focusSections,
+          }),
+        });
+
+        const data = await res.json();
+
+        if (res.ok && data.greeting && data.state) {
+          interviewStateRef.current = data.state;
+          setInterviewState(data.state);
+          setMessages([{ role: "ai", content: data.greeting }]);
+          setPhase(data.state?.phase || "greeting");
+          setTimeout(() => speak(data.greeting), 500);
+        } else {
+          throw new Error(data.error || "No greeting received");
+        }
+      } catch (err) {
+        console.error("Init error:", err);
+        setChatError("Could not initialize AI interviewer session. Please refresh and try again.");
+      } finally {
+        setIsInitializing(false);
+        setAvatarState("idle");
+      }
+    };
+
+    init();
+  }, [sessionReady, id, speak]);
+
+  useEffect(() => {
+    return () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.cancel();
+      }
+      isAutoModeRef.current = false;
+      cancelVoiceRef.current();
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach(t => t.stop());
+      }
+      screenStreamRef.current?.getTracks().forEach(t => t.stop());
+    };
+  }, []);
+
+  // Attach camera stream to video tag
+  useEffect(() => {
+    if (isCameraOn && videoRef.current && streamRef.current) {
+      videoRef.current.srcObject = streamRef.current;
+    }
+  }, [isCameraOn]);
+
+  // Camera Toggle
+  const toggleCamera = useCallback(async () => {
+    if (isCameraOn) {
+      streamRef.current?.getTracks().forEach(t => t.stop());
+      streamRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
+      setIsCameraOn(false);
+    } else {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+          video: { width: { ideal: 640 }, height: { ideal: 360 } },
+          audio: false
+        });
+        streamRef.current = stream;
+        setIsCameraOn(true);
+        setCameraError(null);
+      } catch (err) {
+        console.error("Camera access error:", err);
+        setCameraError("Camera access denied or unavailable. Please grant permission in browser settings.");
+      }
+    }
+  }, [isCameraOn]);
+
+  // --- Real Code Execution Sandbox ---
+
+  const runCode = async () => {
+    if (!codeContent.trim()) return;
+    setIsCodeRunning(true);
+    setCodeStatus("idle");
+    setCodeOutput("> Compiling and executing in sandbox...");
+
+    try {
+      const res = await fetch("/api/code/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          code: codeContent,
+          language: selectedLanguage,
+        }),
+      });
+
+      const data = await res.json();
+      if (data.isError) {
+        setCodeStatus("error");
+        setCodeOutput(data.output || "Execution failed with error.");
+        setSqlTableData(null);
+      } else {
+        setCodeStatus("success");
+        setCodeOutput(data.output || "> Program executed successfully (no output).");
+        if (data.tableData) {
+          setSqlTableData(data.tableData);
+        } else {
+          setSqlTableData(null);
+        }
+      }
+    } catch (e) {
+      console.error("Run code network error:", e);
+      setCodeStatus("error");
+      setCodeOutput("> Failed to connect to code execution engine. Please try again.");
+    } finally {
+      setIsCodeRunning(false);
+    }
+  };
+
+  // Handle language switch (keeps state & AI interviewer in sync with candidate's choice!)
+  const handleLanguageChange = (lang: string) => {
+    setSelectedLanguage(lang);
+    const activeQ = interviewStateRef.current
+      ? getActiveQuestion(interviewStateRef.current.questionPlan, interviewStateRef.current.currentQuestionIndex)
+      : null;
+    if (activeQ) {
+      setCodeContent(getStarterTemplateForLanguage(activeQ, lang));
+    } else if (DEFAULT_CODE_BY_LANG[lang]) {
+      setCodeContent(DEFAULT_CODE_BY_LANG[lang]);
+    }
+    setInterviewState((prev) => {
+      if (!prev) return null;
+      const updated = { ...prev, config: { ...prev.config, programmingLanguage: lang } };
+      interviewStateRef.current = updated;
+      return updated;
+    });
+  };
+
+  // Reset code to current question starter template in the selected language
+  const handleResetCode = () => {
+    const activeQ = interviewState
+      ? getActiveQuestion(interviewState.questionPlan, interviewState.currentQuestionIndex)
+      : null;
+    if (activeQ) {
+      setCodeContent(getStarterTemplateForLanguage(activeQ, selectedLanguage));
+    } else if (DEFAULT_CODE_BY_LANG[selectedLanguage]) {
+      setCodeContent(DEFAULT_CODE_BY_LANG[selectedLanguage]);
+    }
+  };
+
+  // Select a specific question from sequence (honors candidate's selected language)
+  const handleSelectQuestion = (index: number) => {
+    if (!interviewState?.questionPlan?.[index]) return;
+    const q = interviewState.questionPlan[index];
+    setInterviewState((prev) => {
+      if (!prev) return null;
+      const updated = { ...prev, currentQuestionIndex: index, currentQuestion: q.prompt };
+      interviewStateRef.current = updated;
+      return updated;
+    });
+    const targetLang = q.type === "sql" ? "sql" : selectedLanguage;
+    if (q.type === "sql" && selectedLanguage !== "sql") {
+      setSelectedLanguage("sql");
+    }
+    setCodeContent(getStarterTemplateForLanguage(q, targetLang));
+  };
+
+  // Advance to next interview problem
+  const handleNextQuestion = () => {
+    if (!interviewState?.questionPlan) return;
+    const nextIdx = interviewState.currentQuestionIndex + 1;
+    if (nextIdx < interviewState.questionPlan.length) {
+      const nextQ = interviewState.questionPlan[nextIdx];
+      const prevQ = interviewState.questionPlan[interviewState.currentQuestionIndex];
+      setInterviewState((prev) => {
+        if (!prev) return null;
+        const solved = Array.from(new Set([...prev.solvedQuestionIds, prevQ.id]));
+        const updated = {
+          ...prev,
+          currentQuestionIndex: nextIdx,
+          solvedQuestionIds: solved,
+          currentQuestion: nextQ.prompt,
+          lastAskedQuestion: nextQ.prompt,
+        };
+        interviewStateRef.current = updated;
+        return updated;
+      });
+      const targetLang = nextQ.type === "sql" ? "sql" : selectedLanguage;
+      if (nextQ.type === "sql" && selectedLanguage !== "sql") {
+        setSelectedLanguage("sql");
+      }
+      setCodeContent(getStarterTemplateForLanguage(nextQ, targetLang));
+      const transitionMsg = `Well done on that question! Let's proceed to problem ${nextIdx + 1}: "${nextQ.title}". Review the requirements on screen and share your initial thoughts.`;
+      setMessages((prev) => [...prev, { role: "ai", content: transitionMsg }]);
+      speak(transitionMsg);
+    }
+  };
+
+  // Submit current problem solution
+  const handleSubmitSolution = () => {
+    if (!interviewState?.questionPlan) return;
+    const currentQ = interviewState.questionPlan[interviewState.currentQuestionIndex];
+    if (!currentQ) return;
+
+    // Mark current question as solved
+    setInterviewState((prev) => {
+      if (!prev) return null;
+      return {
+        ...prev,
+        solvedQuestionIds: Array.from(new Set([...prev.solvedQuestionIds, currentQ.id])),
+      };
+    });
+
+    const msg = `I have finished coding and verified my solution for "${currentQ.title}":\n\n\`\`\`${selectedLanguage}\n${codeContent}\n\`\`\`\n\nExecution Status: ${codeStatus}\nOutput:\n${codeOutput}\n\nPlease evaluate my code correctness, time complexity, and edge cases.`;
+    sendMessage(msg);
+  };
+
+  // Ask AI interviewer for hint
+  const handleAskHint = (question: any) => {
+    const hintMsg = `Could you give me a small guidance hint for "${question.title}" without revealing the entire answer?`;
+    sendMessage(hintMsg);
+  };
+
+  const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key === "Enter" && !e.shiftKey) {
+      e.preventDefault();
+      sendMessage();
+    }
+  };
+
+  const formatTime = (s: number) => `${Math.floor(s / 60).toString().padStart(2, "0")}:${(s % 60).toString().padStart(2, "0")}`;
+  const topicLabel = (interviewConfig.topic as string) || "Node.js";
+  const difficultyLabel = (interviewConfig.difficulty as string) || "Intermediate";
+
+  const phaseBadgeLabel: Record<string, string> = {
+    greeting: "Welcome", formality: "Check-in", intro: "Introduction", warmup: "Warm-up",
+    technical: "Core Interview", main: "Core Interview", coding: "Live Coding", closing: "Wrapping Up", done: "Completed"
+  };
+
+  return (
+    <div className="flex h-screen w-full flex-col bg-slate-950 text-slate-100 overflow-hidden select-none">
+      <InterviewStartupDialog
+        open={showStartupDialog}
+        onBegin={beginInterviewSession}
+        topic={topicLabel}
+      />
+
+      {/* ── Top Navigation Bar ── */}
+      <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-800/80 px-4 md:px-6 bg-slate-900/90 backdrop-blur z-20">
+        <div className="flex items-center gap-3 min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="font-extrabold text-blue-400 tracking-wider text-sm md:text-base">VEYRIVO AI</span>
+            <span className="text-[10px] bg-blue-950/80 text-blue-300 border border-blue-800/60 px-2 py-0.5 rounded-full font-medium hidden sm:inline-block">LIVE SESSION</span>
+          </div>
+          <span className="hidden sm:block h-4 w-px bg-slate-700" />
+          <h1 className="font-semibold text-xs md:text-sm text-slate-200 truncate max-w-[180px] md:max-w-[260px]">{topicLabel}</h1>
+          <span className="rounded-full bg-slate-800 text-blue-300 border border-slate-700 px-2.5 py-0.5 text-[11px] font-medium capitalize hidden md:inline-block shrink-0">
+            {phaseBadgeLabel[phase] || phase}
+          </span>
+        </div>
+
+        <div className="flex items-center gap-4">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-medium text-slate-400 capitalize hidden sm:inline-block">{difficultyLabel}</span>
+            <span className={`text-xs md:text-sm font-mono font-bold px-2.5 py-1 rounded-md bg-slate-800/80 border border-slate-700 ${timeLeft < 300 ? "text-red-400 animate-pulse border-red-800" : "text-slate-300"}`}>
+              ⏱ {formatTime(timeLeft)}
+            </span>
+          </div>
+        </div>
+      </header>
+
+      {/* ── Main Interview Body ── */}
+      <main className="flex flex-1 overflow-hidden">
+
+        {/* ─── Left Panel: AI Interviewer Video Avatar ─── */}
+        <div className="hidden lg:flex w-72 xl:w-80 flex-col items-center justify-between bg-slate-900/40 border-r border-slate-800/80 p-5 shrink-0">
+          <div className="w-full flex flex-col items-center">
+            <div className="w-full text-center pb-3 border-b border-slate-800/60 mb-4">
+              <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">AI Interviewer</span>
+            </div>
+
+            <InterviewAvatar state={avatarState} name="Sarah Jenkins" title="Staff Technical Interviewer" />
+
+            {interviewState?.questionPlan && (
+              <div className="w-full mt-4">
+                <QuestionPanel
+                  plan={interviewState.questionPlan}
+                  currentIndex={interviewState.currentQuestionIndex}
+                  solvedIds={interviewState.solvedQuestionIds ?? []}
+                  onSelectQuestion={handleSelectQuestion}
+                  onNextQuestion={handleNextQuestion}
+                  onAskHint={handleAskHint}
+                />
+              </div>
+            )}
+
+            {/* Topic & Evaluation Stats */}
+            <div className="w-full mt-6 space-y-3 text-xs bg-slate-900/60 rounded-xl p-3 border border-slate-800">
+              <div className="flex justify-between items-center text-slate-400">
+                <span>Topic</span>
+                <span className="font-semibold text-slate-200 truncate max-w-[140px]">{topicLabel}</span>
+              </div>
+              <div className="flex justify-between items-center text-slate-400">
+                <span>Difficulty</span>
+                <span className="font-semibold text-slate-200 capitalize">{interviewState?.currentDifficulty || difficultyLabel}</span>
+              </div>
+              <div className="flex justify-between items-center text-slate-400">
+                <span>Questions Asked</span>
+                <span className="font-semibold text-slate-200">{interviewState?.questionsAsked?.length || 0}</span>
+              </div>
+
+              {lastEvaluation && (
+                <div className="pt-2 border-t border-slate-800 space-y-1.5">
+                  <div className="flex justify-between text-slate-400">
+                    <span>Accuracy</span>
+                    <span className="font-semibold text-emerald-400">{lastEvaluation.accuracy}/10</span>
+                  </div>
+                  <div className="flex justify-between text-slate-400">
+                    <span>Relevance</span>
+                    <span className="font-semibold text-blue-400">{lastEvaluation.relevance}/10</span>
+                  </div>
+                  <div className="flex justify-between text-slate-400">
+                    <span>Completeness</span>
+                    <span className="font-semibold text-purple-400">{lastEvaluation.completeness}/10</span>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+
+          <div className="w-full text-center text-[11px] text-slate-500 py-2 border-t border-slate-800/40">
+            Natural Two-Way Voice Enabled
+          </div>
+        </div>
+
+        {/* ─── Center Panel: Conversation or Code Editor ─── */}
+        <div className="flex flex-1 flex-col min-w-0 bg-slate-950">
+
+          {/* View Tab Bar */}
+          <div className="flex h-11 shrink-0 items-center justify-between border-b border-slate-800/80 px-3 bg-slate-900/50">
+            <div className="flex items-center gap-1">
+              <Button
+                variant={view === "chat" ? "secondary" : "ghost"}
+                size="sm"
+                onClick={() => setView("chat")}
+                className={`h-8 text-xs font-medium rounded-lg ${view === "chat" ? "bg-slate-800 text-blue-300" : "text-slate-400 hover:text-slate-200"}`}
+              >
+                <MessageSquare className="h-3.5 w-3.5 mr-1.5" />
+                Live Conversation
+              </Button>
+              <Button
+                variant={view === "code" ? "secondary" : "ghost"}
+                size="sm"
+                onClick={() => {
+                  setView("code");
+                  if (!screenShareActive) void startScreenShare();
+                }}
+                className={`h-8 text-xs font-medium rounded-lg ${view === "code" ? "bg-slate-800 text-blue-300" : "text-slate-400 hover:text-slate-200"}`}
+              >
+                <Code className="h-3.5 w-3.5 mr-1.5" />
+                Code Workspace
+              </Button>
+            </div>
+          </div>
+
+          {/* Chat Mode */}
+          {view === "chat" ? (
+            <>
+              {/* Message Transcript */}
+              <div className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col gap-4">
+                {isInitializing ? (
+                  <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-500 my-auto">
+                    <Loader2 className="h-8 w-8 animate-spin text-blue-500" />
+                    <p className="text-sm font-medium">Connecting to AI interviewer...</p>
+                    <p className="text-xs opacity-60">Preparing {topicLabel} adaptive interview session</p>
+                  </div>
+                ) : (
+                  messages.map((msg, i) => (
+                    <div key={i} className={`flex gap-3 ${msg.role === "user" ? "flex-row-reverse" : ""}`}>
+                      <div className={`h-8 w-8 shrink-0 rounded-full flex items-center justify-center text-xs font-semibold
+                        ${msg.role === "ai" ? "bg-blue-600/20 text-blue-400 border border-blue-500/30" : "bg-slate-700 text-slate-200"}`}>
+                        {msg.role === "ai" ? "AI" : "You"}
+                      </div>
+                      <div className={`max-w-[82%] px-4 py-3 rounded-2xl text-sm leading-relaxed shadow-md
+                        ${msg.role === "ai"
+                          ? "bg-slate-900 border border-slate-800 text-slate-200 rounded-tl-sm"
+                          : "bg-blue-600 text-white rounded-tr-sm"}`}>
+                        <div className="whitespace-pre-wrap">{msg.content}</div>
+                        {msg.role === "ai" && (
+                          <button
+                            onClick={() => speak(msg.content)}
+                            className="mt-1.5 opacity-40 hover:opacity-100 transition-opacity inline-flex items-center gap-1 text-[11px] text-blue-300"
+                            title="Replay speech"
+                          >
+                            <Volume2 className="h-3 w-3" /> Listen
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))
+                )}
+
+                {isLoading && (
+                  <div className="flex gap-3">
+                    <div className="h-8 w-8 shrink-0 rounded-full bg-blue-600/20 text-blue-400 border border-blue-500/30 flex items-center justify-center text-xs">
+                      AI
+                    </div>
+                    <div className="bg-slate-900 border border-slate-800 rounded-2xl rounded-tl-sm px-4 py-3 flex items-center gap-2 text-slate-400 text-sm">
+                      <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
+                      <span className="text-xs font-medium">Interviewer is thinking...</span>
+                    </div>
+                  </div>
+                )}
+                <div ref={messagesEndRef} />
+              </div>
+
+              {/* Chat Input & Voice Turn Bar */}
+              <div className="border-t border-slate-800/80 p-3 md:p-4 bg-slate-900/60 shrink-0">
+                {chatError && <p className="text-xs text-red-400 mb-2 px-1">{chatError}</p>}
+                {voiceError && <p className="text-xs text-amber-400 mb-2 px-1">{voiceError}</p>}
+                {cameraError && <p className="text-xs text-red-400 mb-2 px-1">{cameraError}</p>}
+
+                {/* Turn State Banner + Live Mic Meter */}
+                <div className="flex items-center justify-between text-xs font-medium mb-2 px-1 gap-2">
+                  <div className="flex items-center gap-2 min-w-0">
+                    {isTranscribing ? (
+                      <span className="flex items-center gap-2 text-cyan-400">
+                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                        Transcribing your speech with Whisper AI...
+                      </span>
+                    ) : isRecording ? (
+                      <span className="flex items-center gap-2 text-emerald-400">
+                        <span className="h-2 w-2 rounded-full bg-emerald-400 animate-ping shrink-0" />
+                        <span className="truncate">
+                          {hasDetectedSpeech
+                            ? "Hearing you… pause 2s or click Stop & Send"
+                            : "Listening… speak clearly into your mic"}
+                        </span>
+                        {/* Live Audio Level Bars */}
+                        <span className="inline-flex items-end gap-0.5 h-3.5 ml-1" aria-hidden="true">
+                          {[0.35, 0.7, 1, 0.65, 0.4].map((weight, idx) => (
+                            <span
+                              key={idx}
+                              className="w-1 rounded-full bg-emerald-400 transition-all duration-75"
+                              style={{ height: `${Math.max(3, Math.round(audioLevel * 14 * weight))}px` }}
+                            />
+                          ))}
+                        </span>
+                      </span>
+                    ) : avatarState === "speaking" ? (
+                      <span className="flex items-center gap-2 text-blue-400">
+                        <Volume2 className="h-3.5 w-3.5 animate-pulse" />
+                        AI is speaking...
+                      </span>
+                    ) : isLoading ? (
+                      <span className="flex items-center gap-2 text-amber-400">
+                        <Loader2 className="h-3 w-3 animate-spin" />
+                        Thinking & preparing response...
+                      </span>
+                    ) : isAutoMode ? (
+                      <span className="flex items-center gap-2 text-slate-400">
+                        <span className="h-2 w-2 rounded-full bg-emerald-500" />
+                        Whisper hands-free voice ready — click mic or speak
+                      </span>
+                    ) : (
+                      <span className="text-slate-500">Manual mode — type or press mic</span>
+                    )}
+                  </div>
+
+                  {isRecording ? (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={stopVoiceAndSend}
+                      className="h-6 text-[11px] px-2.5 bg-emerald-600/20 hover:bg-emerald-600/30 text-emerald-300 border border-emerald-500/40 shrink-0"
+                    >
+                      <Square className="h-2.5 w-2.5 mr-1 fill-current" />
+                      Stop & Send
+                    </Button>
+                  ) : (
+                    <span className="text-[11px] text-slate-500 hidden sm:inline shrink-0">
+                      {isAutoMode ? "Groq Whisper STT" : "Press Enter to send"}
+                    </span>
+                  )}
+                </div>
+
+                <div className="flex gap-2">
+                  <textarea
+                    value={inputValue}
+                    onChange={e => setInputValue(e.target.value)}
+                    onKeyDown={handleKeyDown}
+                    disabled={isLoading || isInitializing || isTranscribing}
+                    placeholder={
+                      isTranscribing
+                        ? "Transcribing your voice..."
+                        : isRecording
+                        ? "Speaking... pause to auto-send or click Stop & Send"
+                        : "Type your answer or click the mic to speak..."
+                    }
+                    className="flex-1 resize-none rounded-xl border border-slate-700/80 bg-slate-900 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500 min-h-[60px] max-h-[110px] disabled:opacity-50"
+                    rows={2}
+                  />
+                  <Button
+                    onClick={() => sendMessage()}
+                    disabled={isLoading || isInitializing || isTranscribing || !inputValue.trim()}
+                    className="h-auto rounded-xl px-3.5 bg-blue-600 hover:bg-blue-500 text-white self-end mb-0.5"
+                  >
+                    {isLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
+                  </Button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <div className="relative flex-1 flex flex-col min-h-0">
+              <CodeEditorPanel
+                language={selectedLanguage}
+                onLanguageChange={handleLanguageChange}
+                value={codeContent}
+                onChange={setCodeContent}
+                onRun={runCode}
+                onSubmit={handleSubmitSolution}
+                onReset={handleResetCode}
+                isRunning={isCodeRunning}
+                output={codeOutput}
+                codeStatus={codeStatus}
+                tableData={sqlTableData}
+                screenShareActive={screenShareActive}
+                onStartScreenShare={startScreenShare}
+                onAnalyzeScreen={analyzeScreen}
+                isAnalyzing={isAnalyzingScreen}
+                activeQuestion={interviewState ? getActiveQuestion(interviewState.questionPlan, interviewState.currentQuestionIndex) : null}
+                questionIndex={interviewState?.currentQuestionIndex ?? 0}
+                totalQuestions={interviewState?.questionPlan?.length ?? 1}
+                onNextQuestion={handleNextQuestion}
+                onAskHint={handleAskHint}
+              />
+
+              {/* Floating Mini AI Avatar Clone in code mode */}
+              {showFloatingAvatar && (
+                <div className="absolute top-12 right-4 z-20 pointer-events-auto">
+                  <div className="p-2 rounded-2xl bg-slate-950/90 backdrop-blur border border-slate-800 shadow-2xl flex flex-col items-center">
+                    <div className="flex items-center justify-between w-full px-1 mb-1">
+                      <span className="text-[10px] font-bold text-slate-400">AI INTERVIEWER</span>
+                      <button
+                        onClick={() => setShowFloatingAvatar(false)}
+                        className="text-[10px] text-slate-500 hover:text-slate-300 ml-2"
+                        title="Minimize floating avatar"
+                      >
+                        ✕
+                      </button>
+                    </div>
+                    <InterviewAvatar state={avatarState} name="Sarah" compact={true} />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* ─── Right Panel: Candidate Camera Feed ─── */}
+        <div className="hidden md:flex w-64 xl:w-72 flex-col bg-slate-900/40 border-l border-slate-800/80 shrink-0">
+          <div className="p-4 border-b border-slate-800/60 bg-slate-900/80">
+            <div className="relative aspect-video rounded-xl overflow-hidden bg-black/90 border border-slate-800 shadow-inner flex items-center justify-center">
+              {isCameraOn ? (
+                <video
+                  ref={videoRef}
+                  autoPlay
+                  muted
+                  playsInline
+                  className="w-full h-full object-cover transform -scale-x-100"
+                />
+              ) : (
+                <div className="flex flex-col items-center justify-center gap-2 text-slate-500">
+                  <CameraOff className="h-7 w-7 opacity-50" />
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={toggleCamera}
+                    className="text-[11px] h-7 border-slate-700 bg-slate-800 text-slate-300 hover:bg-slate-700"
+                  >
+                    Enable Camera
+                  </Button>
+                </div>
+              )}
+
+              {isCameraOn && (
+                <div className="absolute top-2 right-2 flex items-center gap-1.5 bg-black/70 backdrop-blur rounded-full px-2 py-0.5 border border-red-500/30">
+                  <span className="h-1.5 w-1.5 rounded-full bg-red-500 animate-pulse" />
+                  <span className="text-white text-[9px] font-bold tracking-wider">LIVE</span>
+                </div>
+              )}
+            </div>
+            <p className="text-center text-xs font-medium text-slate-400 mt-2.5 uppercase tracking-wider">Candidate Video</p>
+          </div>
+
+          <div className="flex-1 p-4 text-xs text-slate-400 space-y-3">
+            <p className="font-semibold text-slate-300 uppercase tracking-wider text-[10px]">Live Session Tips</p>
+            <ul className="space-y-2 text-slate-400 leading-relaxed text-[11px]">
+              <li>• Speak clearly into your microphone</li>
+              <li>• Explain your thought process out loud</li>
+              <li>• You can run code anytime in the Code Editor</li>
+              <li>• Click &quot;Discuss with AI&quot; to review results</li>
+            </ul>
+          </div>
+        </div>
+      </main>
+
+      {/* ── Bottom Controls Bar ── */}
+      <footer className="flex h-16 shrink-0 items-center justify-center gap-3 md:gap-5 border-t border-slate-800/80 bg-slate-900/90 backdrop-blur px-4">
+        {/* Speaker / TTS Toggle */}
+        <Button
+          variant="ghost"
+          size="icon"
+          className={`h-10 w-10 rounded-full border border-slate-700/80 ${isTtsEnabled ? "bg-slate-800 text-blue-400" : "text-slate-500 hover:text-slate-300"}`}
+          onClick={() => {
+            setIsTtsEnabled(v => !v);
+            if (isTtsEnabled && typeof window !== "undefined") window.speechSynthesis?.cancel();
+          }}
+          title={isTtsEnabled ? "Mute AI voice" : "Unmute AI voice"}
+        >
+          {isTtsEnabled ? <Volume2 className="h-4 w-4" /> : <VolumeX className="h-4 w-4" />}
+        </Button>
+
+        {/* Camera Toggle */}
+        <Button
+          variant="ghost"
+          size="icon"
+          className={`h-10 w-10 rounded-full border border-slate-700/80 ${isCameraOn ? "bg-slate-800 text-blue-400" : "text-slate-500 hover:text-slate-300"}`}
+          onClick={toggleCamera}
+          title={isCameraOn ? "Turn off camera" : "Turn on camera"}
+        >
+          {isCameraOn ? <Camera className="h-4 w-4" /> : <CameraOff className="h-4 w-4" />}
+        </Button>
+
+        {/* Microphone / Hands-Free Loop Toggle */}
+        <Button
+          variant={isAutoMode ? "default" : "secondary"}
+          size="icon"
+          className={`h-12 w-12 rounded-full transition-all duration-300 ${isAutoMode ? "bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/30 ring-4 ring-blue-500/20" : "bg-slate-800 text-slate-400 border border-slate-700 hover:bg-slate-700"}`}
+          onClick={toggleRecording}
+          title={isAutoMode ? "Hands-Free Voice Mode Active (Click to Pause)" : "Enable Hands-Free Voice Mode"}
+          disabled={isLoading || isInitializing}
+        >
+          {isRecording ? <Mic className="h-5 w-5 animate-pulse text-emerald-300" /> : isAutoMode ? <Mic className="h-5 w-5" /> : <MicOff className="h-5 w-5" />}
+        </Button>
+
+        {/* End Interview */}
+        <Button
+          variant="destructive"
+          className="h-10 px-5 rounded-full text-xs font-semibold bg-red-600 hover:bg-red-500 shadow-md shadow-red-900/20"
+          onClick={() => {
+            if (typeof window !== "undefined" && "speechSynthesis" in window) {
+              window.speechSynthesis.cancel();
+            }
+            isAutoModeRef.current = false;
+            cancelVoiceRef.current();
+            streamRef.current?.getTracks().forEach(t => t.stop());
+            screenStreamRef.current?.getTracks().forEach(t => t.stop());
+            const latestState = interviewStateRef.current || interviewState;
+            if (latestState) {
+              sessionStorage.setItem(`interview_${id}`, JSON.stringify(latestState));
+              window.location.href = `/interview/${id}/report`;
+            } else {
+              window.location.href = "/dashboard";
+            }
+          }}
+        >
+          <PhoneOff className="h-3.5 w-3.5 mr-2" />
+          End Interview
+        </Button>
+      </footer>
+    </div>
+  );
+}
