@@ -1,6 +1,6 @@
 "use client";
 
-import { CheckCircle2, Circle, Lock, ArrowRight, Sparkles, Database, Code2, Layers, HelpCircle } from "lucide-react";
+import { CheckCircle2, Circle, Lock, ArrowRight, Sparkles, Database, Code2, Layers, HelpCircle, type LucideIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import type { PlannedQuestion } from "@/lib/interview/question-bank";
@@ -29,7 +29,7 @@ export function QuestionPanel({
   const totalQuestions = plan.length;
   const solvedCount = solvedIds.length;
 
-  const sectionIcons: Record<string, any> = {
+  const sectionIcons: Record<string, LucideIcon> = {
     sql: Database,
     python: Code2,
     c: Code2,

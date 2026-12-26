@@ -1,6 +1,6 @@
-import initSqlJs, { Database } from 'sql.js';
+import initSqlJs, { Database, type SqlJsStatic, type SqlValue } from 'sql.js';
 
-let sqlPromise: Promise<any> | null = null;
+let sqlPromise: Promise<SqlJsStatic> | null = null;
 
 function getSqlJs() {
   if (!sqlPromise) {
@@ -73,14 +73,14 @@ INSERT INTO orders VALUES (106, 4, '2024-04-05', 920.00, 'cancelled');
 
 export interface SqlExecutionResult {
   columns: string[];
-  values: any[][];
+  values: SqlValue[][];
   formattedTable: string;
   rowCount: number;
   isError: boolean;
   error?: string;
 }
 
-export function formatAsciiTable(columns: string[], values: any[][]): string {
+export function formatAsciiTable(columns: string[], values: SqlValue[][]): string {
   if (!columns.length) return '> Query executed successfully with 0 columns returned.';
   if (!values.length) return `Columns: [${columns.join(', ')}]\n> 0 rows returned.`;
 
@@ -158,14 +158,15 @@ export async function executeSql(query: string): Promise<SqlExecutionResult> {
       rowCount: values.length,
       isError: false,
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
+    const message = err instanceof Error ? err.message : String(err);
     return {
       columns: [],
       values: [],
-      formattedTable: `SQL Error: ${err?.message || String(err)}`,
+      formattedTable: `SQL Error: ${message}`,
       rowCount: 0,
       isError: true,
-      error: err?.message || String(err),
+      error: message,
     };
   } finally {
     try {

@@ -67,7 +67,7 @@ export default async function LoginPage({ searchParams }: { searchParams: Promis
             </p>
 
             <div className="text-center text-sm pt-2 border-t w-full">
-              Don't have an account?{" "}
+              Don&apos;t have an account?{" "}
               <Link href="/signup" className="underline underline-offset-4 font-medium text-primary">
                 Sign up
               </Link>

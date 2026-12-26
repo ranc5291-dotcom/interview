@@ -1,6 +1,6 @@
 import { getSafeUser } from "@/utils/supabase/server";
-import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { BookOpen, ExternalLink, CheckCircle } from "lucide-react";
+import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import { BookOpen, CheckCircle } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import Link from "next/link";
 
@@ -47,14 +47,28 @@ export default async function PracticePage() {
   }
 
   // Flatten learning plans
-  const allPlans = reports?.flatMap((r: any) => {
-    // Check if learning_plan is an array (JSONB)
-    const plans = Array.isArray(r.learning_plan) ? r.learning_plan : [];
-    return plans.map((p: any) => ({
+  interface LearningPlanEntry {
+    topic?: string;
+    action?: string;
+    resource?: string;
+  }
+
+  const allPlans = (reports ?? []).flatMap((raw: unknown) => {
+    const report = raw as {
+      learning_plan?: unknown;
+      interviews?: { topic?: string | null } | { topic?: string | null }[] | null;
+    };
+    const rawPlans: unknown[] = Array.isArray(report.learning_plan) ? report.learning_plan : [];
+    const plans = rawPlans.filter(
+      (p): p is LearningPlanEntry => typeof p === "object" && p !== null && !Array.isArray(p)
+    );
+    const interview = Array.isArray(report.interviews) ? report.interviews[0] : report.interviews;
+    const sourceTopic = interview?.topic || "Unknown Topic";
+    return plans.map((p) => ({
       ...p,
-      sourceTopic: r.interviews?.topic || "Unknown Topic"
+      sourceTopic,
     }));
-  }) || [];
+  });
 
   return (
     <div className="space-y-8">

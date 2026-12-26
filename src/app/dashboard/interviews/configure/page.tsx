@@ -183,12 +183,6 @@ function ConfigureForm() {
     router.push(`/interview/${sessionId}`);
   };
 
-  const difficultyInfo = {
-    beginner: "Fundamentals & basic concepts",
-    intermediate: "Implementation, tradeoffs & debugging",
-    advanced: "Architecture, optimization & edge cases",
-  }[difficulty] || "";
-
   const modeInfo = {
     technical: "Conceptual + practical questions",
     dsa: "Data structures & algorithms with coding",
@@ -700,7 +694,7 @@ function ConfigureForm() {
                   {!isStarting && !isParsingResume && <ArrowRight className="ml-2 h-4 w-4" />}
                 </Button>
                 <p className="text-xs text-muted-foreground text-center">
-                  You'll see a setup screen before the interview begins.
+                  You&apos;ll see a setup screen before the interview begins.
                 </p>
               </div>
             </CardContent>

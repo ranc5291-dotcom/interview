@@ -1,6 +1,6 @@
 import { getSafeUser } from "@/utils/supabase/server";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
-import { Target, Calendar, BarChart2 } from "lucide-react";
+import { Calendar, BarChart2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import Link from "next/link";
 

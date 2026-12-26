@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { InterviewAvatar } from "./InterviewAvatar";
-import { Camera, CameraOff, Mic, MicOff, MonitorUp, Sparkles, Video, CheckCircle2 } from "lucide-react";
+import { CameraOff, MonitorUp, Sparkles, Video, CheckCircle2 } from "lucide-react";
 
 type Props = {
   open: boolean;
@@ -21,7 +21,6 @@ type Props = {
 
 export function InterviewStartupDialog({ open, onBegin, topic }: Props) {
   const [cameraActive, setCameraActive] = useState(false);
-  const [micActive, setMicActive] = useState(true);
   const [cameraError, setCameraError] = useState<string | null>(null);
   const previewVideoRef = useRef<HTMLVideoElement | null>(null);
   const previewStreamRef = useRef<MediaStream | null>(null);
@@ -45,7 +44,7 @@ export function InterviewStartupDialog({ open, onBegin, topic }: Props) {
           setCameraActive(true);
           setCameraError(null);
         }
-      } catch (err) {
+      } catch {
         if (mounted) {
           setCameraActive(false);
           setCameraError("Camera permission was not granted. You can still continue using voice and chat.");

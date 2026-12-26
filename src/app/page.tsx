@@ -26,7 +26,7 @@ export default function Home() {
             <div className="flex flex-col items-center space-y-4 text-center">
               <div className="space-y-2">
                 <h1 className="text-3xl font-bold tracking-tighter sm:text-4xl md:text-5xl lg:text-6xl/none">
-                  Practice interviews like they're real.
+                  Practice interviews like they&apos;re real.
                 </h1>
                 <p className="mx-auto max-w-[700px] text-gray-500 md:text-xl dark:text-gray-400">
                   Veyrivo AI conducts realistic, adaptive interviews, evaluates your answers and coding skills, and builds a personalized plan to help you become interview-ready.

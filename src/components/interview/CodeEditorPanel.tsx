@@ -61,7 +61,7 @@ type Props = {
   isRunning: boolean;
   output: string;
   codeStatus: "idle" | "success" | "error";
-  tableData?: { columns: string[]; values: any[][]; rowCount: number } | null;
+  tableData?: { columns: string[]; values: unknown[][]; rowCount: number } | null;
   screenShareActive: boolean;
   onStartScreenShare: () => void;
   onStopScreenShare?: () => void;
@@ -89,7 +89,6 @@ export function CodeEditorPanel({
   tableData,
   screenShareActive,
   onStartScreenShare,
-  onStopScreenShare,
   onAnalyzeScreen,
   isAnalyzing,
   activeQuestion,

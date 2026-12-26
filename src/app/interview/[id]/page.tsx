@@ -1,10 +1,11 @@
 "use client";
 
 import { useState, use, useEffect, useRef, useCallback } from "react";
+import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Mic, MicOff, PhoneOff, Code, MessageSquare, Send, Loader2, Volume2, VolumeX, Camera, CameraOff, Square } from "lucide-react";
 import type { InterviewState, AnswerEvaluation } from "@/lib/interview/engine";
-import { getActiveQuestion, getStarterTemplateForLanguage } from "@/lib/interview/question-bank";
+import { getActiveQuestion, getStarterTemplateForLanguage, type PlannedQuestion } from "@/lib/interview/question-bank";
 import { formatTextForSpeech, splitTextIntoSpeechChunks, pickBestEnglishVoice } from "@/lib/interview/speech-pronunciation";
 import { CodeEditorPanel } from "@/components/interview/CodeEditorPanel";
 import { QuestionPanel } from "@/components/interview/QuestionPanel";
@@ -85,6 +86,7 @@ class Program {
 
 export default function InterviewRoomPage({ params }: { params: Promise<{ id: string }> }) {
   const { id } = use(params);
+  const router = useRouter();
 
   // Config from sessionStorage
   const [interviewConfig, setInterviewConfig] = useState<Record<string, unknown>>({});
@@ -117,7 +119,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const [isCodeRunning, setIsCodeRunning] = useState(false);
   const [codeOutput, setCodeOutput] = useState("> Press 'Run Code' to execute your solution...");
   const [codeStatus, setCodeStatus] = useState<"idle" | "success" | "error">("idle");
-  const [sqlTableData, setSqlTableData] = useState<{ columns: string[]; values: any[][]; rowCount: number } | null>(null);
+  const [sqlTableData, setSqlTableData] = useState<{ columns: string[]; values: unknown[][]; rowCount: number } | null>(null);
   const [showFloatingAvatar, setShowFloatingAvatar] = useState(true);
 
   // Avatar state: idle | thinking | speaking | listening
@@ -134,7 +136,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const [sessionReady, setSessionReady] = useState(false);
   const [screenShareActive, setScreenShareActive] = useState(false);
   const [isAnalyzingScreen, setIsAnalyzingScreen] = useState(false);
-  const [lastScreenAnalysis, setLastScreenAnalysis] = useState<string | null>(null);
+  const [, setLastScreenAnalysis] = useState<string | null>(null);
 
   // Always-fresh refs to eliminate stale closures inside voice & TTS callbacks
   const interviewStateRef = useRef<InterviewState | null>(null);
@@ -203,13 +205,17 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   useEffect(() => { startVoiceRef.current = startVoice; }, [startVoice]);
   useEffect(() => { cancelVoiceRef.current = cancelVoice; }, [cancelVoice]);
 
-  // Keep avatar synced with voice recorder state when AI isn't speaking/thinking
-  useEffect(() => {
-    if (isAiSpeakingRef.current || isLoadingRef.current) return;
-    if (isRecording) setAvatarState("listening");
-    else if (isTranscribing) setAvatarState("thinking");
-    else setAvatarState((prev) => (prev === "listening" ? "idle" : prev));
-  }, [isRecording, isTranscribing]);
+  // Derive the displayed avatar state from explicit TTS/LLM states + live voice flags
+  const displayAvatarState: "idle" | "thinking" | "speaking" | "listening" =
+    avatarState === "speaking" || avatarState === "thinking"
+      ? avatarState
+      : isRecording
+      ? "listening"
+      : isTranscribing
+      ? "thinking"
+      : avatarState === "listening"
+      ? "idle"
+      : avatarState;
 
   // Auto-scroll
   useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
@@ -222,6 +228,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     isAutoModeRef.current = false;
     setIsAutoMode(false);
     cancelVoiceRef.current();
+    if (ttsFallbackTimerRef.current) {
+      clearTimeout(ttsFallbackTimerRef.current);
+      ttsFallbackTimerRef.current = null;
+    }
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
@@ -242,12 +252,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     setTimeout(() => {
       if (latestState) {
         sessionStorage.setItem(`interview_${id}`, JSON.stringify(latestState));
-        window.location.href = `/interview/${id}/report`;
+        router.push(`/interview/${id}/report`);
       } else {
-        window.location.href = "/dashboard";
+        router.push("/dashboard");
       }
     }, delayMs);
-  }, [id]);
+  }, [id, router]);
 
   // Countdown Timer — starts ONLY after user joins the session, and strictly ends interview at 00:00
   useEffect(() => {
@@ -274,8 +284,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   // Load configuration from sessionStorage
   useEffect(() => {
-    const stored = sessionStorage.getItem(`interview_config_${id}`);
-    if (stored) {
+    let cancelled = false;
+
+    const loadConfig = () => {
+      if (cancelled) return;
+      const stored = sessionStorage.getItem(`interview_config_${id}`);
+      if (!stored) return;
       try {
         const parsed = JSON.parse(stored);
         setInterviewConfig(parsed);
@@ -306,7 +320,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       } catch (e) {
         console.error("Config parse error:", e);
       }
-    }
+    };
+
+    queueMicrotask(loadConfig);
+    return () => {
+      cancelled = true;
+    };
   }, [id]);
 
   // --- TTS Function with Pronunciation Normalization & Sentence Chunking ---
@@ -491,7 +510,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         }
       }
     }
-  }, [speak]);
+  }, [speak, finishInterview]);
 
   useEffect(() => { sendMessageRef.current = sendMessage; }, [sendMessage]);
 
@@ -902,7 +921,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   };
 
   // Ask AI interviewer for hint
-  const handleAskHint = (question: any) => {
+  const handleAskHint = (question: PlannedQuestion) => {
     const hintMsg = `Could you give me a small guidance hint for "${question.title}" without revealing the entire answer?`;
     sendMessage(hintMsg);
   };
@@ -994,7 +1013,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
               <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">AI Interviewer</span>
             </div>
 
-            <InterviewAvatar state={avatarState} name="Sarah Jenkins" title="Staff Technical Interviewer" />
+            <InterviewAvatar state={displayAvatarState} name="Sarah Jenkins" title="Staff Technical Interviewer" />
 
             {interviewState?.questionPlan && (
               <div className="w-full mt-4">
@@ -1168,7 +1187,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                           ))}
                         </span>
                       </span>
-                    ) : avatarState === "speaking" ? (
+                    ) : displayAvatarState === "speaking" ? (
                       <span className="flex items-center gap-2 text-blue-400">
                         <Volume2 className="h-3.5 w-3.5 animate-pulse" />
                         AI is speaking...
@@ -1272,7 +1291,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                         ✕
                       </button>
                     </div>
-                    <InterviewAvatar state={avatarState} name="Sarah" compact={true} />
+                    <InterviewAvatar state={displayAvatarState} name="Sarah" compact={true} />
                   </div>
                 </div>
               )}
