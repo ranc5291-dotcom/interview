@@ -50,16 +50,25 @@ export class GroqProvider implements AIProvider {
         // so give them generous headroom to avoid truncated responses or broken JSON.
         const isReasoningModel = model.includes('gpt-oss');
         const requestedMaxTokens = options.maxTokens ?? 1024;
+        const reasoningPad =
+          options.reasoningEffort === 'high'
+            ? 1800
+            : options.reasoningEffort === 'medium'
+            ? 1200
+            : 600;
         const maxTokens = isReasoningModel
-          ? Math.max(requestedMaxTokens, 1400)
+          ? Math.max(requestedMaxTokens + reasoningPad, 1400)
           : requestedMaxTokens;
 
         const response = await client.chat.completions.create({
           model,
           messages: options.messages,
           temperature: options.temperature ?? 0.7,
-          max_tokens: maxTokens,
+          max_completion_tokens: maxTokens,
           response_format: options.jsonMode ? { type: 'json_object' } : undefined,
+          ...(isReasoningModel && options.reasoningEffort
+            ? { reasoning_effort: options.reasoningEffort }
+            : {}),
         });
 
         const choice = response.choices[0];

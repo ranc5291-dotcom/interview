@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import {
   Loader2,
@@ -104,7 +104,90 @@ export function CodeEditorPanel({
   const [showHints, setShowHints] = useState(false);
   const [clipboardWarning, setClipboardWarning] = useState<string | null>(null);
 
-  const handleMount = (ed: editor.IStandaloneCodeEditor) => {
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const warningTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showClipboardWarning = useCallback((action: string) => {
+    setClipboardWarning(
+      `Proctoring active: ${action} is disabled in the interview sandbox. Type your code manually.`
+    );
+    if (warningTimeoutRef.current) clearTimeout(warningTimeoutRef.current);
+    warningTimeoutRef.current = setTimeout(() => setClipboardWarning(null), 4500);
+  }, []);
+
+  // ── Proctoring: aggressively block copy / cut / paste / drag-drop / shortcuts ──
+  useEffect(() => {
+    const root = rootRef.current;
+    if (!root) return;
+
+    const blockEvent = (e: Event) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const action =
+        e.type === "paste"
+          ? "Pasting"
+          : e.type === "copy"
+          ? "Copying"
+          : e.type === "cut"
+          ? "Cutting"
+          : e.type === "contextmenu"
+          ? "Right-click menu"
+          : e.type === "auxclick"
+          ? "Middle-click paste"
+          : "Drag & drop";
+      showClipboardWarning(action);
+    };
+
+    const blockKeyDown = (e: KeyboardEvent) => {
+      const mod = e.ctrlKey || e.metaKey;
+      const key = e.key.toLowerCase();
+      const isInsertKey = e.key === "Insert" || key === "insert";
+
+      const isCopy = mod && key === "c";
+      const isCut = mod && key === "x";
+      const isPaste = mod && key === "v";
+      const isSelectAll = mod && key === "a";
+      const isShiftInsert = e.shiftKey && isInsertKey; // paste
+      const isCtrlInsert = e.ctrlKey && isInsertKey; // copy
+
+      if (!isCopy && !isCut && !isPaste && !isSelectAll && !isShiftInsert && !isCtrlInsert) {
+        return;
+      }
+
+      const target = e.target as Node | null;
+      const focusedInside = Boolean(
+        (target && root.contains(target)) ||
+          (document.activeElement && root.contains(document.activeElement))
+      );
+      if (!focusedInside) return;
+
+      e.preventDefault();
+      e.stopPropagation();
+      e.stopImmediatePropagation();
+
+      showClipboardWarning(
+        isPaste || isShiftInsert
+          ? "Pasting"
+          : isCopy || isCtrlInsert
+          ? "Copying"
+          : isCut
+          ? "Cutting"
+          : "Select All"
+      );
+    };
+
+    const blockedEvents = ["copy", "cut", "paste", "dragstart", "drop", "contextmenu", "auxclick"];
+    blockedEvents.forEach((evt) => root.addEventListener(evt, blockEvent, true));
+    window.addEventListener("keydown", blockKeyDown, true);
+
+    return () => {
+      blockedEvents.forEach((evt) => root.removeEventListener(evt, blockEvent, true));
+      window.removeEventListener("keydown", blockKeyDown, true);
+      if (warningTimeoutRef.current) clearTimeout(warningTimeoutRef.current);
+    };
+  }, [showClipboardWarning]);
+
+  const handleMount = (ed: editor.IStandaloneCodeEditor, monaco: typeof import("monaco-editor")) => {
     ed.updateOptions({
       minimap: { enabled: true },
       fontSize: 14,
@@ -118,26 +201,49 @@ export function CodeEditorPanel({
       renderWhitespace: "selection",
       cursorBlinking: "smooth",
       smoothScrolling: true,
+      contextmenu: false,
+      dragAndDrop: false,
+      copyWithSyntaxHighlighting: false,
+      readOnly,
     });
 
-    // ── Proctoring: Prevent Copy, Cut, Paste ──
-    const blockClipboard = (e: ClipboardEvent) => {
-      e.preventDefault();
-      setClipboardWarning("📋 Proctoring Active: External copy/paste is restricted in interview mode. Please type your code or use screen sharing.");
-      setTimeout(() => setClipboardWarning(null), 5000);
+    // Override Monaco's built-in clipboard keybindings as a second layer of defense
+    const block = (label: string) => () => {
+      showClipboardWarning(label);
+      return null;
     };
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyV, block("Pasting"));
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyC, block("Copying"));
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyX, block("Cutting"));
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.KeyA, block("Select All"));
+    ed.addCommand(monaco.KeyMod.Shift | monaco.KeyCode.Insert, block("Pasting"));
+    ed.addCommand(monaco.KeyMod.CtrlCmd | monaco.KeyCode.Insert, block("Copying"));
 
     const dom = ed.getDomNode();
-    dom?.addEventListener("copy", blockClipboard);
-    dom?.addEventListener("cut", blockClipboard);
-    dom?.addEventListener("paste", blockClipboard);
-    dom?.addEventListener("contextmenu", (e) => e.preventDefault());
+    if (dom) {
+      const blockDomClipboard = (e: Event) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showClipboardWarning(e.type === "paste" ? "Pasting" : e.type === "copy" ? "Copying" : "Cutting");
+      };
+      dom.addEventListener("copy", blockDomClipboard, true);
+      dom.addEventListener("cut", blockDomClipboard, true);
+      dom.addEventListener("paste", blockDomClipboard, true);
+      dom.addEventListener("contextmenu", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        showClipboardWarning("Right-click menu");
+      }, true);
+    }
   };
 
   const isSql = language === "sql";
 
   return (
-    <div className="flex-1 flex flex-col h-full bg-slate-950 font-sans text-sm overflow-hidden min-h-0 select-none">
+    <div
+      ref={rootRef}
+      className="flex-1 flex flex-col h-full bg-slate-950 font-sans text-sm overflow-hidden min-h-0 select-none"
+    >
       {/* ── Proctoring Warning Toast ── */}
       {clipboardWarning && (
         <div className="flex items-center gap-2 px-3 py-2 bg-amber-500/10 border-b border-amber-500/30 text-amber-300 text-xs animate-in fade-in duration-200">
@@ -168,6 +274,13 @@ export function CodeEditorPanel({
               <option value="rust">Rust</option>
               <option value="csharp">C#</option>
             </select>
+            <span
+              className="hidden md:inline-flex items-center gap-1 text-[10px] font-semibold text-amber-300/90 bg-amber-500/10 border border-amber-500/25 rounded-full px-2 py-0.5"
+              title="Copy, cut, paste, drag-drop and right-click are disabled in the interview sandbox"
+            >
+              <ShieldAlert className="h-3 w-3" />
+              Clipboard Locked
+            </span>
           </div>
 
           {activeQuestion && (
@@ -400,6 +513,7 @@ export function CodeEditorPanel({
                 readOnly,
                 copyWithSyntaxHighlighting: false,
                 dragAndDrop: false,
+                contextmenu: false,
                 minimap: { enabled: true },
               }}
             />

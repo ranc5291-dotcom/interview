@@ -5,11 +5,15 @@ export interface AIMessage {
   content: string;
 }
 
+export type AIReasoningEffort = 'low' | 'medium' | 'high';
+
 export interface AICompletionOptions {
   messages: AIMessage[];
   temperature?: number;
   maxTokens?: number;
   jsonMode?: boolean;
+  /** Optional reasoning depth hint for reasoning-capable models. */
+  reasoningEffort?: AIReasoningEffort;
 }
 
 export interface AICompletionResult {

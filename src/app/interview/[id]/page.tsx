@@ -146,6 +146,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const isAiSpeakingRef = useRef(false);
   const isLoadingRef = useRef(false);
   const isTtsRef = useRef(true);
+  const ttsFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const hasInitializedRef = useRef(false);
   const sendMessageRef = useRef<(overrideText?: string) => Promise<void>>(async () => {});
   const startVoiceRef = useRef<() => Promise<void>>(async () => {});
@@ -312,17 +313,29 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   const speak = useCallback((text: string) => {
     const cleanText = formatTextForSpeech(text);
+    if (ttsFallbackTimerRef.current) {
+      clearTimeout(ttsFallbackTimerRef.current);
+      ttsFallbackTimerRef.current = null;
+    }
+
     if (!cleanText || !isTtsRef.current || typeof window === "undefined" || !("speechSynthesis" in window)) {
-      if (isAutoModeRef.current && !isLoadingRef.current) {
-        setTimeout(() => {
-          if (isAutoModeRef.current && !isLoadingRef.current && !isAiSpeakingRef.current) {
-            void startVoiceRef.current();
-          }
-        }, 350);
-      }
+      // No audible TTS available: still animate the interviewer speaking for a
+      // natural duration so the avatar visibly presents the answer.
+      setAvatarState("speaking");
+      const wordCount = cleanText.trim().split(/\s+/).filter(Boolean).length || 1;
+      const estimatedMs = Math.min(14000, Math.max(1600, wordCount * 240));
+      ttsFallbackTimerRef.current = setTimeout(() => {
+        ttsFallbackTimerRef.current = null;
+        setAvatarState("idle");
+        if (isAutoModeRef.current && !isLoadingRef.current && !isAiSpeakingRef.current) {
+          void startVoiceRef.current();
+        }
+      }, estimatedMs);
       return;
     }
 
+    // Animate immediately (don't wait for the async utterance.onstart event)
+    setAvatarState("speaking");
     window.speechSynthesis.cancel();
     // Stop recording while AI speaks to avoid echo feedback
     cancelVoiceRef.current();
@@ -407,6 +420,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     // Cancel speech and stop active listening during API call
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
+    }
+    if (ttsFallbackTimerRef.current) {
+      clearTimeout(ttsFallbackTimerRef.current);
+      ttsFallbackTimerRef.current = null;
     }
     isAiSpeakingRef.current = false;
     cancelVoiceRef.current();
