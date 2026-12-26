@@ -9,6 +9,8 @@ import {
   type QuestionSection,
 } from './question-bank';
 import {
+  detectLanguagesFromResume,
+  detectPrimaryLanguageFromResume,
   formatStructuredResumeForPrompt,
   type StructuredResume,
 } from './resume-parser';
@@ -152,11 +154,38 @@ function getTopicGuidance(topic: string, mode: InterviewMode, difficulty: Diffic
 
 // --- System Prompt Builder ---
 
-function buildInterviewerSystemPrompt(state: InterviewState): string {
+function buildInterviewerSystemPrompt(state: InterviewState, remainingSeconds?: number): string {
   const { config, phase, questionsAsked, strengths, weaknesses, currentDifficulty, candidateName } = state;
   const topicDetails = getTopicGuidance(config.topic, config.mode, currentDifficulty);
   const activePlanned = getActiveQuestion(state.questionPlan, state.currentQuestionIndex);
   const isTechnicalPhase = ['warmup', 'technical', 'main', 'coding'].includes(phase);
+
+  const totalSeconds = Math.max(60, (config.durationMinutes || 30) * 60);
+  const remSec = typeof remainingSeconds === 'number' ? Math.max(0, Math.round(remainingSeconds)) : null;
+  const remMin = remSec !== null ? Math.floor(remSec / 60) : null;
+  const remSecPart = remSec !== null ? remSec % 60 : null;
+  let timeAwarenessBlock = '';
+  if (remSec !== null) {
+    const timeStr = `${remMin}m ${String(remSecPart).padStart(2, '0')}s`;
+    if (remSec <= 0) {
+      timeAwarenessBlock = `TIME STATUS: TIME IS UP (0m 00s remaining).
+- IMMEDIATELY conclude the interview warmly in 2-3 sentences.
+- Briefly thank the candidate${candidateName ? ` (${candidateName})` : ''}, mention 1 real strength from the session, and let them know their report is being generated now.
+- Do NOT ask any new question. Set "nextPhase": "done" and "action": "closing".`;
+    } else if (remSec <= 60) {
+      timeAwarenessBlock = `TIME STATUS: FINAL MINUTE (${timeStr} remaining out of ${config.durationMinutes} min).
+- DO NOT ask any new technical or coding question!
+- Wrap up politely now, briefly highlight one strength and one area to explore further, thank the candidate, and let them know the session is concluding.
+- Set "nextPhase": "closing" and "action": "closing".`;
+    } else if (remSec <= Math.min(180, Math.round(totalSeconds * 0.2))) {
+      timeAwarenessBlock = `TIME STATUS: WRAPPING UP (${timeStr} remaining out of ${config.durationMinutes} min).
+- You are near the end of the timeline. Do NOT start a brand-new multi-part coding or system design problem.
+- Finish the current discussion concisely, or ask at most one short closing question before wrapping up.`;
+    } else {
+      timeAwarenessBlock = `TIME STATUS: ${timeStr} remaining out of ${config.durationMinutes} min.
+- Pace the interview so you naturally cover background, deep project questions, technical concepts, and coding within the timeline.`;
+    }
+  }
 
   const plannedBlock = !isTechnicalPhase
     ? `SCHEDULED QUESTION (HOLD — do NOT ask yet during ${phase.toUpperCase()} unless the candidate explicitly asks to jump straight into technical questions):
@@ -193,15 +222,21 @@ Note: The full question text is visible on the candidate's screen. Ask one sharp
     : '';
   const modeResumeNote =
     config.mode === 'resume' && hasResume
-      ? `RESUME-BASED INTERVIEW INSTRUCTIONS (STRICT):\n- You are conducting a 100% RESUME-BASED interview.\n- Every major question and follow-up MUST reference a concrete project, internship/company/role, technology/skill, certification, or achievement explicitly listed in the candidate's resume above.\n- Ask WHY they chose specific technologies, what challenges/bugs they solved, exact architecture/implementation details, trade-offs, and measurable outcomes.\n- Never ask generic unrelated textbook questions when you can ground the question directly in their resume.\n- Never invent projects, companies, or skills that are not in the resume.\n`
+      ? `RESUME-BASED INTERVIEW INSTRUCTIONS (STRICT):\n- You are conducting a 100% RESUME-BASED interview — calibrate question depth naturally to the candidate's actual resume level (do NOT mention arbitrary labels like "Beginner").\n- Cover ALL THREE areas from their resume as time allows: (1) deep dives into their actual projects & architecture, (2) core technical concepts from the exact skills/frameworks/databases listed on their resume, and (3) a practical coding question in a programming language they actually list on their resume (e.g., ${config.programmingLanguage || 'Python'}).\n- Ask WHY they chose specific technologies, what challenges/bugs they solved, exact architecture/implementation details, trade-offs, and measurable outcomes.\n- Never ask generic unrelated textbook questions when you can ground the question directly in their resume.\n- Never invent projects, companies, or skills that are not in the resume.\n`
       : '';
 
+  const levelLine =
+    config.mode === 'resume'
+      ? `conducting a personalized Resume-Based interview calibrated to the candidate's actual background`
+      : `conducting an adaptive ${currentDifficulty} level technical interview on "${config.topic}" (${config.mode} mode)`;
+
   return `You are Sarah Jenkins, a friendly, sharp, and highly experienced Staff Technical Interviewer at Veyrivo AI.
-You are conducting an adaptive ${currentDifficulty} level technical interview on "${config.topic}" (${config.mode} mode).
+You are ${levelLine}.
 Duration: ~${config.durationMinutes} minutes.
 ${candidateContext}
 ${config.programmingLanguage ? `Preferred Coding Language: ${config.programmingLanguage} (ALWAYS honor this language when giving coding tasks or reviewing code unless the candidate requests a switch!)` : ''}
 ${config.jobDescription ? `Target Role / Job Description: ${config.jobDescription.slice(0, 1000)}` : ''}
+${timeAwarenessBlock ? `\n${timeAwarenessBlock}\n` : ''}
 ${resumeBlock}
 ${modeResumeNote}
 
@@ -224,10 +259,12 @@ CRITICAL INTELLIGENCE RULES (FOLLOW STRICTLY):
    • If the answer is correct & thorough -> affirm *specifically* what they got right, then deepen with a concrete edge case, trade-off, or scale challenge (or move to the next scheduled question).
    • If the answer is partial or vague -> point out the exact missing piece without giving away everything, and ask a targeted follow-up.
    • If the answer is wrong -> politely correct the misconception with a brief accurate explanation, then check understanding or re-angle the question.
-4. ONE QUESTION AT A TIME: Never stack multiple unrelated questions in a single response.
-5. NO REPETITION: Never repeat your previous question verbatim unless the candidate asked you to repeat it.
-6. RESPECT META-REQUESTS: If the candidate says "skip intro", "start the interview", "go ahead", "ask me about my resume", or "let's get to questions", immediately jump to phase "technical" and ask the active scheduled question — do NOT ask them to repeat their intro when you already have their resume. If they ask to skip/move to the next problem, transition cleanly.
-7. SPOKEN STYLE: Your response is spoken aloud via TTS. Write crisp, natural spoken English (2–4 sentences max, plain text — avoid heavy markdown tables, raw asterisks, or giant code dumps unless briefly naming a snippet).
+   • If the candidate says "I don't know" or "I am not aware of it" -> reassure them warmly, give a brief 2-sentence conceptual explanation in plain English (NEVER say "here is a code example" or "drop this into your project" without actually including the code!), and smoothly transition to the next question or an easier angle.
+4. NO PHANTOM CODE OR LINKS: Never claim "Here's a snippet", "See below", or "I've pasted an example" unless you actually write the snippet inside your response text.
+5. ONE QUESTION AT A TIME: Never stack multiple unrelated questions in a single response.
+6. NO REPETITION: Never repeat your previous question verbatim unless the candidate asked you to repeat it.
+7. RESPECT META-REQUESTS: If the candidate says "skip intro", "start the interview", "go ahead", "ask me about my resume", or "let's get to questions", immediately jump to phase "technical" and ask the active scheduled question — do NOT ask them to repeat their intro when you already have their resume. If they ask to skip/move to the next problem, transition cleanly.
+8. SPOKEN STYLE: Your response is spoken aloud via TTS. Write crisp, natural spoken English (2–4 sentences max, plain text — avoid heavy markdown tables, raw asterisks, or giant code dumps unless briefly naming a snippet).
 
 DOMAIN-SPECIFIC ACCURACY GUIDELINES:
 - SQL: Verify joins, GROUP BY, aggregations, window functions (DENSE_RANK/ROW_NUMBER), NULLs, ties, empty sets, and indexing.
@@ -318,10 +355,19 @@ export async function generateResumeQuestionPlan(
   if (!config.structuredResume && resumeText.length < 40) return [];
 
   const formattedResume = formatStructuredResumeForPrompt(config.structuredResume, resumeText);
-  const maxQuestions = Math.max(4, Math.min(7, Math.floor(config.durationMinutes / 5)));
-  const preferredLang = config.programmingLanguage || 'javascript';
+  const detectedLanguages = detectLanguagesFromResume(config.structuredResume, resumeText);
+  const primaryLang = config.programmingLanguage || detectPrimaryLanguageFromResume(config.structuredResume, resumeText);
+  const codingLangs = detectedLanguages.filter((l) => l !== 'sql');
+  const hasSql = detectedLanguages.includes('sql');
 
-  const prompt = `You are a Staff Technical Interviewer creating a tailored ${config.difficulty} interview question plan based STRICTLY on this candidate's resume.
+  const maxQuestions =
+    config.durationMinutes <= 15 ? 4 :
+    config.durationMinutes <= 30 ? 6 :
+    config.durationMinutes <= 45 ? 7 : 8;
+
+  const langListText = codingLangs.length > 0 ? codingLangs.join(', ') : primaryLang;
+
+  const prompt = `You are a Staff Technical Interviewer creating a tailored interview question plan based STRICTLY on this candidate's resume, calibrated to their actual experience level and ${config.durationMinutes}-minute timeline.
 
 VERIFIED CANDIDATE RESUME:
 """
@@ -329,15 +375,18 @@ ${formattedResume.slice(0, 7500)}
 """
 
 Interview Mode: ${config.mode}
-Topic/Role: ${config.topic}
-Preferred Coding Language: ${preferredLang}
+Duration: ${config.durationMinutes} minutes
+Detected Programming Languages on Resume: ${langListText}${hasSql ? ', SQL' : ''}
+Primary Coding Language to Use: ${primaryLang}
 Number of questions to generate: ${maxQuestions}
 
-Create ${maxQuestions} realistic, deeply specific questions grounded in ACTUAL items from the resume above:
-- Name the candidate's real projects, internships/companies, roles, technologies, and achievements verbatim.
-- Cover a balanced mix across their projects, work experience, and core skills listed on their resume.
-- Include at least 1 practical coding or SQL question tailored to their stack (in ${preferredLang} if it's coding) if mode is not purely HR/behavioral.
-- Include 1 architecture/design or optimization question tied to one of their real projects.
+MANDATORY BALANCED MIX (use exact resume skills, projects, and experience verbatim):
+1. PROJECT DEEP-DIVE (1–2 questions): Name the candidate's real projects/internships and probe architecture, challenges, bugs, and trade-offs.
+2. TECHNICAL SKILLS (1–2 questions): Ask core technical concept questions directly from the exact skills, frameworks, databases, or tools listed on their resume (e.g. FastAPI, React, Firebase, Docker, ML, etc.).
+3. CODING (at least 1–2 questions when duration >= 15 min): Practical coding problem(s) in the EXACT programming language(s) listed on their resume (${langListText}).
+   - If Python is listed on the resume, you MUST include a Python coding question ("language": "python", "section": "python", "type": "coding") with clean Python starterCode (TODO stub only, NOT the full solution!).
+   - Do NOT default to JavaScript/TypeScript if the resume emphasizes Python, Java, C++, or C.
+4. ${hasSql ? 'SQL (1 question): Include a practical SQL query question tied to one of their projects.' : 'SYSTEM/ARCHITECTURE (1 question): Ask a scaling/design question tied to one of their real projects.'}
 - NEVER invent fake projects, fake companies, or skills not listed in the resume.
 
 Respond ONLY with valid JSON:
@@ -351,7 +400,8 @@ Respond ONLY with valid JSON:
       "difficulty": "easy" | "medium" | "hard",
       "prompt": "<clear 1-2 sentence question Sarah will ask>",
       "displayText": "<detailed problem description referencing their resume context>",
-      "language": "${preferredLang}",
+      "language": "<exact coding language from resume, e.g. ${primaryLang}>",
+      "starterCode": "<for coding/sql questions: clean starter TODO stub in that exact language, NOT the answer; else omit>",
       "hints": ["<helpful hint 1>"],
       "constraints": ["<optional constraint>"]
     }
@@ -362,11 +412,11 @@ Respond ONLY with valid JSON:
     try {
       const result = await provider.complete({
         messages: [
-          { role: 'system', content: 'You are an expert technical interviewer. Generate realistic resume-specific questions. Respond ONLY in valid JSON.' },
+          { role: 'system', content: 'You are an expert technical interviewer. Generate realistic resume-specific questions covering projects, technical skills, and coding in the exact languages listed on the resume. Respond ONLY in valid JSON.' },
           { role: 'user', content: prompt },
         ],
         temperature: attempt === 0 ? 0.3 : 0.15,
-        maxTokens: 2800,
+        maxTokens: 3200,
         jsonMode: true,
       });
 
@@ -379,13 +429,14 @@ Respond ONLY with valid JSON:
         .slice(0, maxQuestions)
         .map((q, idx) => ({
           id: q.id || `resume-${idx + 1}`,
-          section: q.section || 'behavioral',
+          section: q.section || (q.type === 'coding' && primaryLang === 'python' ? 'python' : 'behavioral'),
           type: q.type || 'conceptual',
           title: q.title!.trim(),
           difficulty: q.difficulty || 'medium',
           prompt: q.prompt!.trim(),
           displayText: (q.displayText || q.prompt!).trim(),
-          language: q.type === 'sql' ? 'sql' : (q.language || preferredLang),
+          language: q.type === 'sql' ? 'sql' : (q.language && q.language !== 'none' ? q.language.toLowerCase() : primaryLang),
+          starterCode: typeof q.starterCode === 'string' && q.starterCode.trim() ? q.starterCode : undefined,
           hints: Array.isArray(q.hints) ? q.hints.filter((h): h is string => typeof h === 'string') : undefined,
           constraints: Array.isArray(q.constraints) ? q.constraints.filter((c): c is string => typeof c === 'string') : undefined,
         }));
@@ -455,7 +506,8 @@ function extractCandidateName(intro: string): string | undefined {
 export async function processConversation(
   provider: AIProvider,
   state: InterviewState,
-  userMessage: string
+  userMessage: string,
+  remainingSeconds?: number
 ): Promise<{ aiResponse: string; updatedState: InterviewState; evaluation?: AnswerEvaluation }> {
 
   state = normalizeInterviewState(state);
@@ -559,8 +611,8 @@ export async function processConversation(
     }
   }
 
-  // Build prompt for interviewer response
-  const systemPrompt = buildInterviewerSystemPrompt(workingState);
+  // Build prompt for interviewer response (with live time awareness!)
+  const systemPrompt = buildInterviewerSystemPrompt(workingState, remainingSeconds);
   const messages = [
     { role: 'system' as const, content: systemPrompt },
     // Include last 20 messages so the interviewer retains full session context
@@ -645,6 +697,15 @@ export async function processConversation(
     }
   }
 
+  // Strictly enforce timeline boundaries even if the model forgets
+  if (typeof remainingSeconds === 'number') {
+    if (remainingSeconds <= 0) {
+      nextPhase = 'done';
+    } else if (remainingSeconds <= 60 && nextPhase !== 'done') {
+      nextPhase = 'closing';
+    }
+  }
+
   // Check if we reached closing condition
   const allScheduledDone =
     workingState.currentQuestionIndex >= workingState.questionPlan.length &&
@@ -654,7 +715,7 @@ export async function processConversation(
     nextPhase = 'closing';
   }
 
-  const maxQuestions = Math.max(3, Math.floor(state.config.durationMinutes / 5));
+  const maxQuestions = Math.max(4, Math.floor(state.config.durationMinutes / 4));
   if (workingState.questionsAsked.length >= maxQuestions && nextPhase === 'technical') {
     nextPhase = 'closing';
   }

@@ -3,40 +3,23 @@ import { pathToFileURL } from 'node:url';
 import PDFParser from 'pdf2json';
 import mammoth from 'mammoth';
 import type { AIProvider } from '../ai/provider';
+import {
+  detectLanguagesFromResume,
+  detectPrimaryLanguageFromResume,
+  type StructuredResume,
+  type StructuredResumeEducation,
+  type StructuredResumeExperience,
+  type StructuredResumeProject,
+} from './resume-types';
 
-export interface StructuredResumeExperience {
-  company: string;
-  role: string;
-  duration?: string;
-  highlights: string[];
-}
-
-export interface StructuredResumeProject {
-  name: string;
-  techStack?: string[];
-  highlights: string[];
-}
-
-export interface StructuredResumeEducation {
-  institution: string;
-  degree: string;
-  year?: string;
-  score?: string;
-}
-
-export interface StructuredResume {
-  name?: string;
-  email?: string;
-  phone?: string;
-  location?: string;
-  summary?: string;
-  skills: string[];
-  experience: StructuredResumeExperience[];
-  projects: StructuredResumeProject[];
-  education: StructuredResumeEducation[];
-  certifications: string[];
-  achievements: string[];
-}
+export {
+  detectLanguagesFromResume,
+  detectPrimaryLanguageFromResume,
+  type StructuredResume,
+  type StructuredResumeEducation,
+  type StructuredResumeExperience,
+  type StructuredResumeProject,
+};
 
 export interface ExtractionQuality {
   score: number;
@@ -655,3 +638,4 @@ export function formatStructuredResumeForPrompt(
 
   return parts.join('\n\n');
 }
+

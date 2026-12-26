@@ -99,6 +99,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const [phase, setPhase] = useState("greeting");
   const [view, setView] = useState<"chat" | "code">("chat");
   const [timeLeft, setTimeLeft] = useState(30 * 60);
+  const [isEndingSession, setIsEndingSession] = useState(false);
 
   // Voice & Audio state
   const [isTtsEnabled, setIsTtsEnabled] = useState(true);
@@ -139,6 +140,8 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const interviewStateRef = useRef<InterviewState | null>(null);
   const inputValueRef = useRef("");
   const selectedLanguageRef = useRef("javascript");
+  const timeLeftRef = useRef(30 * 60);
+  const hasEndedRef = useRef(false);
   const isAutoModeRef = useRef(true);
   const isAiSpeakingRef = useRef(false);
   const isLoadingRef = useRef(false);
@@ -151,6 +154,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   useEffect(() => { interviewStateRef.current = interviewState; }, [interviewState]);
   useEffect(() => { inputValueRef.current = inputValue; }, [inputValue]);
   useEffect(() => { selectedLanguageRef.current = selectedLanguage; }, [selectedLanguage]);
+  useEffect(() => { timeLeftRef.current = timeLeft; }, [timeLeft]);
   useEffect(() => { isTtsRef.current = isTtsEnabled; }, [isTtsEnabled]);
   useEffect(() => { isLoadingRef.current = isLoading; }, [isLoading]);
   useEffect(() => { isAutoModeRef.current = isAutoMode; }, [isAutoMode]);
@@ -209,11 +213,63 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   // Auto-scroll
   useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
 
-  // Countdown Timer
+  // End session cleanly & redirect to report
+  const finishInterview = useCallback((reason: "time_up" | "completed" | "manual") => {
+    if (hasEndedRef.current) return;
+    hasEndedRef.current = true;
+    setIsEndingSession(true);
+    isAutoModeRef.current = false;
+    setIsAutoMode(false);
+    cancelVoiceRef.current();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+    streamRef.current?.getTracks().forEach(t => t.stop());
+    screenStreamRef.current?.getTracks().forEach(t => t.stop());
+
+    const latestState = interviewStateRef.current;
+    if (reason === "time_up" && latestState) {
+      const closingMsg = "Our scheduled interview time is up! Thank you for your time today — I'm generating your performance report now.";
+      setMessages(prev => {
+        const last = prev[prev.length - 1];
+        if (last?.role === "ai" && last.content.includes("time is up")) return prev;
+        return [...prev, { role: "ai", content: closingMsg }];
+      });
+    }
+
+    const delayMs = reason === "manual" ? 0 : 1800;
+    setTimeout(() => {
+      if (latestState) {
+        sessionStorage.setItem(`interview_${id}`, JSON.stringify(latestState));
+        window.location.href = `/interview/${id}/report`;
+      } else {
+        window.location.href = "/dashboard";
+      }
+    }, delayMs);
+  }, [id]);
+
+  // Countdown Timer — starts ONLY after user joins the session, and strictly ends interview at 00:00
   useEffect(() => {
-    const timer = setInterval(() => setTimeLeft(t => Math.max(0, t - 1)), 1000);
+    if (!sessionReady || isEndingSession) return;
+    const timer = setInterval(() => {
+      setTimeLeft((t) => {
+        const next = Math.max(0, t - 1);
+        timeLeftRef.current = next;
+        if (next === 0) {
+          clearInterval(timer);
+        }
+        return next;
+      });
+    }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [sessionReady, isEndingSession]);
+
+  // Hard stop & auto-report when timer hits 00:00
+  useEffect(() => {
+    if (sessionReady && timeLeft === 0 && !hasEndedRef.current) {
+      finishInterview("time_up");
+    }
+  }, [sessionReady, timeLeft, finishInterview]);
 
   // Load configuration from sessionStorage
   useEffect(() => {
@@ -328,6 +384,11 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   // --- Send Message (always reads fresh interviewStateRef!) ---
 
   const sendMessage = useCallback(async (overrideText?: string) => {
+    if (hasEndedRef.current || timeLeftRef.current <= 0) {
+      finishInterview("time_up");
+      return;
+    }
+
     const content = (overrideText ?? inputValueRef.current).trim();
     if (!content || isLoadingRef.current) return;
 
@@ -361,6 +422,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           message: content,
           state: currentState,
           screenContext: screenContextRef.current ?? undefined,
+          remainingSeconds: timeLeftRef.current,
         }),
       });
 
@@ -369,7 +431,8 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       if (res.ok && data.response && data.state) {
         interviewStateRef.current = data.state;
         setInterviewState(data.state);
-        setPhase(data.phase || data.state.phase || "technical");
+        const nextPhase = data.phase || data.state.phase || "technical";
+        setPhase(nextPhase);
         if (data.state.config?.programmingLanguage) {
           const nextLang = String(data.state.config.programmingLanguage).toLowerCase();
           if (nextLang !== selectedLanguageRef.current && DEFAULT_CODE_BY_LANG[nextLang]) {
@@ -384,7 +447,11 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         aiReplySpoken = true;
         isLoadingRef.current = false;
         setIsLoading(false);
-        speak(data.response);
+        if (nextPhase === "done") {
+          finishInterview("completed");
+        } else {
+          speak(data.response);
+        }
       } else {
         setChatError(data.error || "Could not get a response from the AI interviewer. Please try again.");
         setMessages(prev => [...prev, { role: "ai", content: "Sorry, I hit an error processing your last message. Please resend it and I'll jump right back in." }]);
@@ -440,7 +507,8 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   // --- Initial Interview Startup ---
 
-  // Load language-matched starter code when active question index changes (NEVER overwrite candidate's language except for SQL questions)
+  // Load language-matched starter code when active question index changes
+  // In Resume-Based mode, honor each coding question's specific resume language (e.g. python, sql, javascript)
   useEffect(() => {
     if (!interviewState?.questionPlan?.length) return;
     const q = getActiveQuestion(
@@ -449,18 +517,27 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     );
     if (!q) return;
 
-    const targetLang = q.type === "sql" ? "sql" : selectedLanguage;
-    if (q.type === "sql" && selectedLanguage !== "sql") {
-      setSelectedLanguage("sql");
+    const isResume = interviewState.config?.mode === "resume";
+    const qLang = q.language && DEFAULT_CODE_BY_LANG[q.language.toLowerCase()] ? q.language.toLowerCase() : "";
+    const targetLang =
+      q.type === "sql"
+        ? "sql"
+        : isResume && q.type === "coding" && qLang
+          ? qLang
+          : selectedLanguageRef.current;
+
+    if (targetLang !== selectedLanguageRef.current) {
+      selectedLanguageRef.current = targetLang;
+      setSelectedLanguage(targetLang);
     }
     if (q.type === "coding" || q.type === "sql") {
       setCodeContent(getStarterTemplateForLanguage(q, targetLang));
       setView("code");
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     interviewState?.currentQuestionIndex,
     interviewState?.questionPlan,
+    interviewState?.config?.mode,
   ]);
 
   const captureScreenFrame = useCallback(async (): Promise<string | null> => {
@@ -596,6 +673,16 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         if (res.ok && data.greeting && data.state) {
           interviewStateRef.current = data.state;
           setInterviewState(data.state);
+          // Sync auto-detected resume programming language (e.g. Python) into Code Workspace!
+          const startLang = data.state.config?.programmingLanguage
+            ? String(data.state.config.programmingLanguage).toLowerCase()
+            : "";
+          if (startLang && DEFAULT_CODE_BY_LANG[startLang]) {
+            selectedLanguageRef.current = startLang;
+            setSelectedLanguage(startLang);
+            const firstQ = getActiveQuestion(data.state.questionPlan, data.state.currentQuestionIndex);
+            setCodeContent(firstQ ? getStarterTemplateForLanguage(firstQ, startLang) : DEFAULT_CODE_BY_LANG[startLang]);
+          }
           setMessages([{ role: "ai", content: data.greeting }]);
           setPhase(data.state?.phase || "greeting");
           setTimeout(() => speak(data.greeting), 500);
@@ -811,8 +898,9 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   };
 
   const formatTime = (s: number) => `${Math.floor(s / 60).toString().padStart(2, "0")}:${(s % 60).toString().padStart(2, "0")}`;
-  const topicLabel = (interviewConfig.topic as string) || "Node.js";
-  const difficultyLabel = (interviewConfig.difficulty as string) || "Intermediate";
+  const isResumeMode = (interviewConfig.mode as string) === "resume";
+  const topicLabel = isResumeMode ? "Resume-Based Interview" : ((interviewConfig.topic as string) || "Node.js");
+  const difficultyLabel = isResumeMode ? "Tailored to Resume" : ((interviewConfig.difficulty as string) || "Intermediate");
 
   const phaseBadgeLabel: Record<string, string> = {
     greeting: "Welcome", formality: "Check-in", intro: "Introduction", warmup: "Warm-up",
@@ -826,6 +914,19 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         onBegin={beginInterviewSession}
         topic={topicLabel}
       />
+
+      {/* ── Time's Up / Ending Overlay ── */}
+      {isEndingSession && (
+        <div className="fixed inset-0 z-50 flex flex-col items-center justify-center bg-slate-950/90 backdrop-blur-sm p-6 text-center">
+          <Loader2 className="h-10 w-10 animate-spin text-blue-400 mb-4" />
+          <h2 className="text-2xl font-bold text-white">
+            {timeLeft === 0 ? "Interview Time Complete" : "Wrapping Up Interview"}
+          </h2>
+          <p className="text-slate-300 mt-2 max-w-md text-sm">
+            Thank you for completing your session. Saving your conversation and generating your performance report...
+          </p>
+        </div>
+      )}
 
       {/* ── Top Navigation Bar ── */}
       <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-800/80 px-4 md:px-6 bg-slate-900/90 backdrop-blur z-20">
@@ -843,13 +944,28 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
         <div className="flex items-center gap-4">
           <div className="flex items-center gap-2">
-            <span className="text-xs font-medium text-slate-400 capitalize hidden sm:inline-block">{difficultyLabel}</span>
-            <span className={`text-xs md:text-sm font-mono font-bold px-2.5 py-1 rounded-md bg-slate-800/80 border border-slate-700 ${timeLeft < 300 ? "text-red-400 animate-pulse border-red-800" : "text-slate-300"}`}>
+            {!isResumeMode && (
+              <span className="text-xs font-medium text-slate-400 capitalize hidden sm:inline-block">{difficultyLabel}</span>
+            )}
+            <span className={`text-xs md:text-sm font-mono font-bold px-2.5 py-1 rounded-md bg-slate-800/80 border border-slate-700 ${timeLeft <= 60 ? "text-red-400 animate-pulse border-red-700 bg-red-950/40" : timeLeft <= 180 ? "text-amber-300 border-amber-700 bg-amber-950/30" : "text-slate-300"}`}>
               ⏱ {formatTime(timeLeft)}
             </span>
           </div>
         </div>
       </header>
+
+      {/* ── Live Timeline Warning Banner ── */}
+      {sessionReady && !isEndingSession && timeLeft > 0 && timeLeft <= 120 && (
+        <div className={`px-4 py-1.5 text-center text-xs font-medium border-b ${
+          timeLeft <= 60
+            ? "bg-red-950/70 border-red-800 text-red-200"
+            : "bg-amber-950/50 border-amber-800/70 text-amber-200"
+        }`}>
+          {timeLeft <= 60
+            ? `Final minute (${formatTime(timeLeft)} left) — wrapping up your interview automatically when time ends.`
+            : `${Math.ceil(timeLeft / 60)} minutes remaining — please wrap up your current answer soon.`}
+        </div>
+      )}
 
       {/* ── Main Interview Body ── */}
       <main className="flex flex-1 overflow-hidden">
@@ -883,8 +999,14 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                 <span className="font-semibold text-slate-200 truncate max-w-[140px]">{topicLabel}</span>
               </div>
               <div className="flex justify-between items-center text-slate-400">
-                <span>Difficulty</span>
-                <span className="font-semibold text-slate-200 capitalize">{interviewState?.currentDifficulty || difficultyLabel}</span>
+                <span>{isResumeMode ? "Mode" : "Difficulty"}</span>
+                <span className="font-semibold text-slate-200 capitalize">
+                  {isResumeMode ? "Resume-Based" : (interviewState?.currentDifficulty || difficultyLabel)}
+                </span>
+              </div>
+              <div className="flex justify-between items-center text-slate-400">
+                <span>Language</span>
+                <span className="font-semibold text-blue-300 uppercase">{selectedLanguage}</span>
               </div>
               <div className="flex justify-between items-center text-slate-400">
                 <span>Questions Asked</span>
@@ -1071,9 +1193,11 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                     value={inputValue}
                     onChange={e => setInputValue(e.target.value)}
                     onKeyDown={handleKeyDown}
-                    disabled={isLoading || isInitializing || isTranscribing}
+                    disabled={isLoading || isInitializing || isTranscribing || isEndingSession || timeLeft === 0}
                     placeholder={
-                      isTranscribing
+                      isEndingSession || timeLeft === 0
+                        ? "Interview time has ended — generating report..."
+                        : isTranscribing
                         ? "Transcribing your voice..."
                         : isRecording
                         ? "Speaking... pause to auto-send or click Stop & Send"
@@ -1084,7 +1208,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                   />
                   <Button
                     onClick={() => sendMessage()}
-                    disabled={isLoading || isInitializing || isTranscribing || !inputValue.trim()}
+                    disabled={isLoading || isInitializing || isTranscribing || isEndingSession || timeLeft === 0 || !inputValue.trim()}
                     className="h-auto rounded-xl px-3.5 bg-blue-600 hover:bg-blue-500 text-white self-end mb-0.5"
                   >
                     {isLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Send className="h-4 w-4" />}
@@ -1221,7 +1345,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           className={`h-12 w-12 rounded-full transition-all duration-300 ${isAutoMode ? "bg-blue-600 hover:bg-blue-500 text-white shadow-lg shadow-blue-600/30 ring-4 ring-blue-500/20" : "bg-slate-800 text-slate-400 border border-slate-700 hover:bg-slate-700"}`}
           onClick={toggleRecording}
           title={isAutoMode ? "Hands-Free Voice Mode Active (Click to Pause)" : "Enable Hands-Free Voice Mode"}
-          disabled={isLoading || isInitializing}
+          disabled={isLoading || isInitializing || isEndingSession || timeLeft === 0}
         >
           {isRecording ? <Mic className="h-5 w-5 animate-pulse text-emerald-300" /> : isAutoMode ? <Mic className="h-5 w-5" /> : <MicOff className="h-5 w-5" />}
         </Button>
@@ -1230,22 +1354,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         <Button
           variant="destructive"
           className="h-10 px-5 rounded-full text-xs font-semibold bg-red-600 hover:bg-red-500 shadow-md shadow-red-900/20"
-          onClick={() => {
-            if (typeof window !== "undefined" && "speechSynthesis" in window) {
-              window.speechSynthesis.cancel();
-            }
-            isAutoModeRef.current = false;
-            cancelVoiceRef.current();
-            streamRef.current?.getTracks().forEach(t => t.stop());
-            screenStreamRef.current?.getTracks().forEach(t => t.stop());
-            const latestState = interviewStateRef.current || interviewState;
-            if (latestState) {
-              sessionStorage.setItem(`interview_${id}`, JSON.stringify(latestState));
-              window.location.href = `/interview/${id}/report`;
-            } else {
-              window.location.href = "/dashboard";
-            }
-          }}
+          onClick={() => finishInterview("manual")}
         >
           <PhoneOff className="h-3.5 w-3.5 mr-2" />
           End Interview

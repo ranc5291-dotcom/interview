@@ -11,7 +11,7 @@ import { useSearchParams, useRouter } from "next/navigation";
 import { ArrowLeft, ArrowRight, Clock, Gauge, Layers, Code2, User, FileText, Loader2, CheckCircle2, X } from "lucide-react";
 import Link from "next/link";
 import type { QuestionSection } from "@/lib/interview/question-bank";
-import type { StructuredResume } from "@/lib/interview/resume-parser";
+import { detectLanguagesFromResume, detectPrimaryLanguageFromResume, type StructuredResume } from "@/lib/interview/resume-types";
 
 function ConfigureForm() {
   const searchParams = useSearchParams();
@@ -38,6 +38,7 @@ function ConfigureForm() {
   const [difficulty, setDifficulty] = useState("intermediate");
   const [duration, setDuration] = useState("30");
   const [mode, setMode] = useState(defaultMode);
+  const isResumeMode = mode === "resume";
   const [language, setLanguage] = useState(getInitialLang(defaultTopic, defaultMode));
   const [languageTouched, setLanguageTouched] = useState(false);
   const [isStarting, setIsStarting] = useState(false);
@@ -98,7 +99,14 @@ function ConfigureForm() {
       setResumeFileName(data.fileName || file.name);
       setResumePreview(data.preview || "");
       setResumeMethod(data.method || "");
-      setStructuredResume(data.structured || null);
+      const parsedStructured = (data.structured || null) as StructuredResume | null;
+      setStructuredResume(parsedStructured);
+
+      // Auto-detect coding language from the extracted resume skills
+      if (isResumeMode || !languageTouched) {
+        const detected = detectPrimaryLanguageFromResume(parsedStructured, data.text || "");
+        setLanguage(detected);
+      }
 
       // Auto-switch to resume-based mode if user uploaded on generic/blank topic
       if (!topic.trim() || topic === "Resume-Based") {
@@ -133,27 +141,33 @@ function ConfigureForm() {
   };
 
   const handleStartInterview = () => {
-    if (!topic.trim()) {
+    const effectiveTopic = isResumeMode ? (topic.trim() || "Resume-Based") : topic.trim();
+    if (!effectiveTopic) {
       setFormError("Please enter a topic or role for the interview.");
       return;
     }
 
-    if (mode === "resume" && !resumeText.trim()) {
-      setFormError("Please upload your resume (PDF, DOCX, or TXT) or paste your resume highlights before starting a Resume-Based interview.");
+    if (isResumeMode && !resumeText.trim()) {
+      setFormError("Please upload your resume (PDF, DOCX, or TXT) or paste your resume text before starting a Resume-Based interview.");
       return;
     }
 
     setFormError(null);
     setIsStarting(true);
 
+    // For Resume-Based mode, auto-detect primary coding language from extracted skills
+    const detectedLang = isResumeMode
+      ? detectPrimaryLanguageFromResume(structuredResume, resumeText)
+      : (language !== "none" ? language : undefined);
+
     // Build config object
     const config = {
-      topic: topic.trim(),
-      difficulty,
+      topic: effectiveTopic,
+      difficulty: isResumeMode ? undefined : difficulty,
       durationMinutes: parseInt(duration),
       mode,
-      programmingLanguage: language !== "none" ? language : undefined,
-      focusSections: focusSections.length > 0 ? focusSections : undefined,
+      programmingLanguage: detectedLang,
+      focusSections: isResumeMode ? undefined : (focusSections.length > 0 ? focusSections : undefined),
       resumeText: resumeText.trim() || undefined,
       resumeFileName: resumeFileName || undefined,
       structuredResume: structuredResume || undefined,
@@ -189,6 +203,10 @@ function ConfigureForm() {
     full: "Behavioral + technical + coding",
   }[mode] || "";
 
+  const detectedResumeLanguages = isResumeMode && (structuredResume || resumeText)
+    ? detectLanguagesFromResume(structuredResume, resumeText)
+    : [];
+
   return (
     <div className="flex-1 p-4 md:p-8 pt-6 max-w-4xl mx-auto w-full">
       {/* Header */}
@@ -197,183 +215,250 @@ function ConfigureForm() {
           <ArrowLeft className="mr-2 h-4 w-4" />
           Back to Categories
         </Link>
-        <h1 className="text-3xl font-bold tracking-tight">Configure Interview</h1>
-        <p className="text-muted-foreground mt-1">Set up your practice session to match your real interview.</p>
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h1 className="text-3xl font-bold tracking-tight">
+              {isResumeMode ? "Resume-Based Interview" : "Configure Interview"}
+            </h1>
+            <p className="text-muted-foreground mt-1">
+              {isResumeMode
+                ? "Upload your resume and choose your interview timeline. Questions covering your projects, technical skills, and coding will be tailored automatically."
+                : "Set up your practice session to match your real interview."}
+            </p>
+          </div>
+          {isResumeMode && (
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => {
+                setMode("technical");
+                setTopic("");
+              }}
+            >
+              Switch to Topic Interview
+            </Button>
+          )}
+        </div>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-3">
         {/* Main Form */}
         <div className="lg:col-span-2 space-y-6">
 
-          {/* Topic */}
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-base flex items-center gap-2">
-                <Layers className="h-4 w-4 text-primary" />
-                Topic / Role
-              </CardTitle>
-              <CardDescription>What are you preparing for?</CardDescription>
-            </CardHeader>
-            <CardContent>
-              <Input
-                value={topic}
-                onChange={(e) => handleTopicSelect(e.target.value)}
-                placeholder="e.g. React, DSA, DBMS, Python, HR, System Design..."
-                className="text-base"
-              />
-              <div className="flex flex-wrap gap-2 mt-3">
-                {["React", "Python", "C", "C++", "Java", "SQL", "DSA", "DBMS", "System Design", "HR", "Full Stack", "Machine Learning"].map((t) => (
-                  <Badge
-                    key={t}
-                    variant={topic === t ? "default" : "outline"}
-                    className="cursor-pointer text-xs"
-                    onClick={() => handleTopicSelect(t)}
-                  >
-                    {t}
-                  </Badge>
-                ))}
+          {/* In Resume-Based mode, show ONLY Timeline + Resume Upload (no difficulty / language / topic clutter!) */}
+          {!isResumeMode && (
+            <>
+              {/* Topic */}
+              <Card>
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-base flex items-center gap-2">
+                    <Layers className="h-4 w-4 text-primary" />
+                    Topic / Role
+                  </CardTitle>
+                  <CardDescription>What are you preparing for?</CardDescription>
+                </CardHeader>
+                <CardContent>
+                  <Input
+                    value={topic}
+                    onChange={(e) => handleTopicSelect(e.target.value)}
+                    placeholder="e.g. React, DSA, DBMS, Python, HR, System Design..."
+                    className="text-base"
+                  />
+                  <div className="flex flex-wrap gap-2 mt-3">
+                    {["React", "Python", "C", "C++", "Java", "SQL", "DSA", "DBMS", "System Design", "HR", "Full Stack", "Machine Learning"].map((t) => (
+                      <Badge
+                        key={t}
+                        variant={topic === t ? "default" : "outline"}
+                        className="cursor-pointer text-xs"
+                        onClick={() => handleTopicSelect(t)}
+                      >
+                        {t}
+                      </Badge>
+                    ))}
+                  </div>
+                </CardContent>
+              </Card>
+
+              {/* Difficulty + Duration */}
+              <div className="grid sm:grid-cols-2 gap-4">
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle className="text-base flex items-center gap-2">
+                      <Gauge className="h-4 w-4 text-primary" />
+                      Difficulty
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    {["beginner", "intermediate", "advanced"].map((d) => (
+                      <button
+                        key={d}
+                        onClick={() => setDifficulty(d)}
+                        className={`w-full text-left px-4 py-3 rounded-lg border transition-all text-sm ${
+                          difficulty === d
+                            ? "border-primary bg-primary/5 text-primary font-medium"
+                            : "border-border hover:border-primary/50"
+                        }`}
+                      >
+                        <div className="font-medium capitalize">{d}</div>
+                        <div className="text-xs text-muted-foreground mt-0.5">
+                          {d === "beginner"
+                            ? "Fundamentals & basic concepts"
+                            : d === "intermediate"
+                            ? "Implementation, tradeoffs & debugging"
+                            : "Architecture, optimization & edge cases"}
+                        </div>
+                      </button>
+                    ))}
+                  </CardContent>
+                </Card>
+
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle className="text-base flex items-center gap-2">
+                      <Clock className="h-4 w-4 text-primary" />
+                      Duration
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent className="space-y-3">
+                    {[["15", "Quick Practice"], ["30", "Standard Session"], ["45", "Extended Interview"], ["60", "Full Interview"]].map(([val, label]) => (
+                      <button
+                        key={val}
+                        onClick={() => setDuration(val)}
+                        className={`w-full text-left px-4 py-3 rounded-lg border transition-all text-sm ${
+                          duration === val
+                            ? "border-primary bg-primary/5 text-primary font-medium"
+                            : "border-border hover:border-primary/50"
+                        }`}
+                      >
+                        <span className="font-medium">{val} minutes</span>
+                        <span className="text-muted-foreground ml-2 text-xs">· {label}</span>
+                      </button>
+                    ))}
+                  </CardContent>
+                </Card>
               </div>
-            </CardContent>
-          </Card>
 
-          {/* Difficulty + Duration */}
-          <div className="grid sm:grid-cols-2 gap-4">
-            <Card>
-              <CardHeader className="pb-3">
-                <CardTitle className="text-base flex items-center gap-2">
-                  <Gauge className="h-4 w-4 text-primary" />
-                  Difficulty
-                </CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                {["beginner", "intermediate", "advanced"].map((d) => (
-                  <button
-                    key={d}
-                    onClick={() => setDifficulty(d)}
-                    className={`w-full text-left px-4 py-3 rounded-lg border transition-all text-sm ${
-                      difficulty === d
-                        ? "border-primary bg-primary/5 text-primary font-medium"
-                        : "border-border hover:border-primary/50"
-                    }`}
-                  >
-                    <div className="font-medium capitalize">{d}</div>
-                    <div className="text-xs text-muted-foreground mt-0.5">
-                      {difficultyInfo}
-                    </div>
-                  </button>
-                ))}
-              </CardContent>
-            </Card>
+              {/* Mode + Language */}
+              <div className="grid sm:grid-cols-2 gap-4">
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle className="text-base flex items-center gap-2">
+                      <User className="h-4 w-4 text-primary" />
+                      Interview Mode
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <Select value={mode} onValueChange={(v) => v && setMode(v)}>
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="technical">Technical</SelectItem>
+                        <SelectItem value="dsa">DSA / Coding</SelectItem>
+                        <SelectItem value="tech_dsa">Technical + DSA</SelectItem>
+                        <SelectItem value="hr">HR / Behavioral</SelectItem>
+                        <SelectItem value="behavioral">Pure Behavioral</SelectItem>
+                        <SelectItem value="resume">Resume Based</SelectItem>
+                        <SelectItem value="system_design">System Design</SelectItem>
+                        <SelectItem value="sql">SQL / Database</SelectItem>
+                        <SelectItem value="mixed">Mixed (Design + SQL + Code)</SelectItem>
+                        <SelectItem value="coding_only">Coding Only</SelectItem>
+                        <SelectItem value="full">Full Loop</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <p className="text-xs text-muted-foreground mt-2">{modeInfo}</p>
+                  </CardContent>
+                </Card>
 
+                <Card>
+                  <CardHeader className="pb-3">
+                    <CardTitle className="text-base flex items-center gap-2">
+                      <Code2 className="h-4 w-4 text-primary" />
+                      Language
+                    </CardTitle>
+                  </CardHeader>
+                  <CardContent>
+                    <Select value={language} onValueChange={(v) => { if (v) { setLanguage(v); setLanguageTouched(true); } }}>
+                      <SelectTrigger>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="javascript">JavaScript</SelectItem>
+                        <SelectItem value="typescript">TypeScript</SelectItem>
+                        <SelectItem value="python">Python</SelectItem>
+                        <SelectItem value="java">Java</SelectItem>
+                        <SelectItem value="cpp">C++</SelectItem>
+                        <SelectItem value="c">C</SelectItem>
+                        <SelectItem value="csharp">C#</SelectItem>
+                        <SelectItem value="go">Go</SelectItem>
+                        <SelectItem value="rust">Rust</SelectItem>
+                        <SelectItem value="sql">SQL</SelectItem>
+                        <SelectItem value="none">Not Applicable</SelectItem>
+                      </SelectContent>
+                    </Select>
+                    <p className="text-xs text-muted-foreground mt-2">Preferred coding language</p>
+                  </CardContent>
+                </Card>
+              </div>
+
+              <Card>
+                <CardHeader className="pb-3">
+                  <CardTitle className="text-base">Question mix</CardTitle>
+                  <CardDescription>
+                    Pick sections to include (shown one at a time during the interview). Leave empty to auto-detect from topic.
+                  </CardDescription>
+                </CardHeader>
+                <CardContent className="flex flex-wrap gap-2">
+                  {sectionOptions.map((s) => (
+                    <Badge
+                      key={s.id}
+                      variant={focusSections.includes(s.id) ? "default" : "outline"}
+                      className="cursor-pointer"
+                      onClick={() => toggleSection(s.id)}
+                    >
+                      {s.label}
+                    </Badge>
+                  ))}
+                </CardContent>
+              </Card>
+            </>
+          )}
+
+          {/* In Resume-Based mode, show ONLY Timeline selector cleanly */}
+          {isResumeMode && (
             <Card>
               <CardHeader className="pb-3">
                 <CardTitle className="text-base flex items-center gap-2">
                   <Clock className="h-4 w-4 text-primary" />
-                  Duration
+                  Interview Timeline
                 </CardTitle>
+                <CardDescription>
+                  Choose how long your resume-based interview should run. The AI will pace questions strictly within this timeline and wrap up automatically when time ends.
+                </CardDescription>
               </CardHeader>
-              <CardContent className="space-y-3">
-                {[["15", "Quick Practice"], ["30", "Standard Session"], ["45", "Extended Interview"], ["60", "Full Interview"]].map(([val, label]) => (
+              <CardContent className="grid sm:grid-cols-2 gap-3">
+                {[
+                  ["15", "Quick Screening", "Background, project & 1 coding/tech Q"],
+                  ["30", "Standard Interview", "Projects, core skills & coding challenge"],
+                  ["45", "Deep Dive", "Multiple projects, technical & coding"],
+                  ["60", "Full Loop", "Full resume coverage + architecture & code"],
+                ].map(([val, label, desc]) => (
                   <button
                     key={val}
                     onClick={() => setDuration(val)}
                     className={`w-full text-left px-4 py-3 rounded-lg border transition-all text-sm ${
                       duration === val
-                        ? "border-primary bg-primary/5 text-primary font-medium"
+                        ? "border-primary bg-primary/5 text-primary font-medium ring-1 ring-primary/20"
                         : "border-border hover:border-primary/50"
                     }`}
                   >
-                    <span className="font-medium">{val} minutes</span>
-                    <span className="text-muted-foreground ml-2 text-xs">· {label}</span>
+                    <div className="font-semibold">{val} minutes · {label}</div>
+                    <div className="text-xs text-muted-foreground mt-0.5">{desc}</div>
                   </button>
                 ))}
               </CardContent>
             </Card>
-          </div>
-
-          {/* Mode + Language */}
-          <div className="grid sm:grid-cols-2 gap-4">
-            <Card>
-              <CardHeader className="pb-3">
-                <CardTitle className="text-base flex items-center gap-2">
-                  <User className="h-4 w-4 text-primary" />
-                  Interview Mode
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <Select value={mode} onValueChange={(v) => v && setMode(v)}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="technical">Technical</SelectItem>
-                    <SelectItem value="dsa">DSA / Coding</SelectItem>
-                    <SelectItem value="tech_dsa">Technical + DSA</SelectItem>
-                    <SelectItem value="hr">HR / Behavioral</SelectItem>
-                    <SelectItem value="behavioral">Pure Behavioral</SelectItem>
-                    <SelectItem value="resume">Resume Based</SelectItem>
-                    <SelectItem value="system_design">System Design</SelectItem>
-                    <SelectItem value="sql">SQL / Database</SelectItem>
-                    <SelectItem value="mixed">Mixed (Design + SQL + Code)</SelectItem>
-                    <SelectItem value="coding_only">Coding Only</SelectItem>
-                    <SelectItem value="full">Full Loop</SelectItem>
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground mt-2">{modeInfo}</p>
-              </CardContent>
-            </Card>
-
-            <Card>
-              <CardHeader className="pb-3">
-                <CardTitle className="text-base flex items-center gap-2">
-                  <Code2 className="h-4 w-4 text-primary" />
-                  Language
-                </CardTitle>
-              </CardHeader>
-              <CardContent>
-                <Select value={language} onValueChange={(v) => { if (v) { setLanguage(v); setLanguageTouched(true); } }}>
-                  <SelectTrigger>
-                    <SelectValue />
-                  </SelectTrigger>
-                  <SelectContent>
-                    <SelectItem value="javascript">JavaScript</SelectItem>
-                    <SelectItem value="typescript">TypeScript</SelectItem>
-                    <SelectItem value="python">Python</SelectItem>
-                    <SelectItem value="java">Java</SelectItem>
-                    <SelectItem value="cpp">C++</SelectItem>
-                    <SelectItem value="c">C</SelectItem>
-                    <SelectItem value="csharp">C#</SelectItem>
-                    <SelectItem value="go">Go</SelectItem>
-                    <SelectItem value="rust">Rust</SelectItem>
-                    <SelectItem value="sql">SQL</SelectItem>
-                    <SelectItem value="none">Not Applicable</SelectItem>
-                  </SelectContent>
-                </Select>
-                <p className="text-xs text-muted-foreground mt-2">Preferred coding language</p>
-              </CardContent>
-            </Card>
-          </div>
-
-          <Card>
-            <CardHeader className="pb-3">
-              <CardTitle className="text-base">Question mix</CardTitle>
-              <CardDescription>
-                Pick sections to include (shown one at a time during the interview). Leave empty to auto-detect from topic.
-              </CardDescription>
-            </CardHeader>
-            <CardContent className="flex flex-wrap gap-2">
-              {sectionOptions.map((s) => (
-                <Badge
-                  key={s.id}
-                  variant={focusSections.includes(s.id) ? "default" : "outline"}
-                  className="cursor-pointer"
-                  onClick={() => toggleSection(s.id)}
-                >
-                  {s.label}
-                </Badge>
-              ))}
-            </CardContent>
-          </Card>
+          )}
 
           {/* Resume */}
           <Card className={mode === "resume" ? "border-primary/50 ring-1 ring-primary/20" : ""}>
@@ -559,25 +644,39 @@ function ConfigureForm() {
             <CardContent className="space-y-4">
               <div className="space-y-3 text-sm">
                 <div className="flex justify-between">
-                  <span className="text-muted-foreground">Topic</span>
-                  <span className="font-medium text-right max-w-[150px] truncate">{topic || "—"}</span>
+                  <span className="text-muted-foreground">Mode</span>
+                  <span className="font-medium capitalize">
+                    {isResumeMode ? "Resume-Based" : mode.replace("_", " + ")}
+                  </span>
                 </div>
+                {!isResumeMode && (
+                  <>
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Topic</span>
+                      <span className="font-medium text-right max-w-[150px] truncate">{topic || "—"}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Difficulty</span>
+                      <span className="font-medium capitalize">{difficulty}</span>
+                    </div>
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Language</span>
+                      <span className="font-medium capitalize">{language === "none" ? "N/A" : language}</span>
+                    </div>
+                  </>
+                )}
                 <div className="flex justify-between">
-                  <span className="text-muted-foreground">Difficulty</span>
-                  <span className="font-medium capitalize">{difficulty}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-muted-foreground">Duration</span>
+                  <span className="text-muted-foreground">Timeline</span>
                   <span className="font-medium">{duration} min</span>
                 </div>
-                <div className="flex justify-between">
-                  <span className="text-muted-foreground">Mode</span>
-                  <span className="font-medium capitalize">{mode.replace("_", " + ")}</span>
-                </div>
-                <div className="flex justify-between">
-                  <span className="text-muted-foreground">Language</span>
-                  <span className="font-medium capitalize">{language === "none" ? "N/A" : language}</span>
-                </div>
+                {isResumeMode && detectedResumeLanguages.length > 0 && (
+                  <div className="flex justify-between items-start gap-2">
+                    <span className="text-muted-foreground shrink-0">Detected Stack</span>
+                    <span className="font-medium text-right capitalize text-xs">
+                      {detectedResumeLanguages.slice(0, 4).join(", ")}
+                    </span>
+                  </div>
+                )}
               </div>
 
               <div className="border-t pt-4 space-y-3">
@@ -595,7 +694,7 @@ function ConfigureForm() {
                 <Button
                   className="w-full rounded-full h-12 text-base font-semibold"
                   onClick={handleStartInterview}
-                  disabled={!topic.trim() || isStarting || isParsingResume}
+                  disabled={(isResumeMode ? !resumeText.trim() : !topic.trim()) || isStarting || isParsingResume}
                 >
                   {isStarting ? "Preparing..." : isParsingResume ? "Parsing Resume..." : "Start Interview"}
                   {!isStarting && !isParsingResume && <ArrowRight className="ml-2 h-4 w-4" />}

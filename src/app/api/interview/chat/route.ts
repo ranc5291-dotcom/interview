@@ -5,10 +5,11 @@ import { processConversation, type InterviewState } from '@/lib/interview/engine
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json();
-    const { message, state, screenContext } = body as {
+    const { message, state, screenContext, remainingSeconds } = body as {
       message: string;
       state: InterviewState;
       screenContext?: string;
+      remainingSeconds?: number;
     };
 
     if (!message || !state) {
@@ -22,7 +23,8 @@ export async function POST(request: NextRequest) {
     const { aiResponse, updatedState, evaluation } = await processConversation(
       groqProvider,
       state,
-      enrichedMessage
+      enrichedMessage,
+      remainingSeconds
     );
 
     return NextResponse.json({
