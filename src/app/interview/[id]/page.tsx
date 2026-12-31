@@ -9,6 +9,7 @@ import { getActiveQuestion, getStarterTemplateForLanguage, type PlannedQuestion 
 import { formatTextForSpeech, splitTextIntoSpeechChunks, pickBestEnglishVoice } from "@/lib/interview/speech-pronunciation";
 import { CodeEditorPanel } from "@/components/interview/CodeEditorPanel";
 import { QuestionPanel } from "@/components/interview/QuestionPanel";
+import { StageStepper } from "@/components/interview/StageStepper";
 import { InterviewAvatar } from "@/components/interview/InterviewAvatar";
 import { InterviewStartupDialog } from "@/components/interview/InterviewStartupDialog";
 import { useVoiceRecorder } from "@/hooks/useVoiceRecorder";
@@ -98,7 +99,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const [isInitializing, setIsInitializing] = useState(true);
   const [interviewState, setInterviewState] = useState<InterviewState | null>(null);
   const [lastEvaluation, setLastEvaluation] = useState<AnswerEvaluation | null>(null);
-  const [phase, setPhase] = useState("greeting");
+  const [phase, setPhase] = useState("introduction");
   const [view, setView] = useState<"chat" | "code">("chat");
   const [timeLeft, setTimeLeft] = useState(30 * 60);
   const [isEndingSession, setIsEndingSession] = useState(false);
@@ -330,7 +331,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   // --- TTS Function with Pronunciation Normalization & Sentence Chunking ---
 
-  const speak = useCallback((text: string) => {
+  const speak = useCallback((text: string, onComplete?: () => void) => {
     const cleanText = formatTextForSpeech(text);
     if (ttsFallbackTimerRef.current) {
       clearTimeout(ttsFallbackTimerRef.current);
@@ -346,6 +347,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       ttsFallbackTimerRef.current = setTimeout(() => {
         ttsFallbackTimerRef.current = null;
         setAvatarState("idle");
+        if (onComplete) {
+          onComplete();
+          return;
+        }
         if (isAutoModeRef.current && !isLoadingRef.current && !isAiSpeakingRef.current) {
           void startVoiceRef.current();
         }
@@ -366,6 +371,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     const handleAllDone = () => {
       isAiSpeakingRef.current = false;
       setAvatarState("idle");
+
+      // Final message finished (e.g. goodbye) — let the caller close the session.
+      if (onComplete) {
+        onComplete();
+        return;
+      }
 
       // Auto-reactivate Whisper microphone for candidate when AI finishes speaking
       if (isAutoModeRef.current && !isLoadingRef.current) {
@@ -467,8 +478,14 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       if (res.ok && data.response && data.state) {
         interviewStateRef.current = data.state;
         setInterviewState(data.state);
-        const nextPhase = data.phase || data.state.phase || "technical";
+        const nextPhase = data.phase || data.state.phase || "introduction";
         setPhase(nextPhase);
+        // The workspace only opens for the Coding Test stage; other stages use chat.
+        if (nextPhase === "coding") {
+          if (currentState.phase !== "coding") setView("code");
+        } else {
+          setView("chat");
+        }
         if (data.state.config?.programmingLanguage) {
           const nextLang = String(data.state.config.programmingLanguage).toLowerCase();
           if (nextLang !== selectedLanguageRef.current && DEFAULT_CODE_BY_LANG[nextLang]) {
@@ -484,7 +501,8 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         isLoadingRef.current = false;
         setIsLoading(false);
         if (nextPhase === "done") {
-          finishInterview("completed");
+          // Speak the closing goodbye first, then finish and generate the report.
+          speak(data.response, () => finishInterview("completed"));
         } else {
           speak(data.response);
         }
@@ -568,7 +586,6 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     }
     if (q.type === "coding" || q.type === "sql") {
       setCodeContent(getStarterTemplateForLanguage(q, targetLang));
-      setView("code");
     }
   }, [
     interviewState?.currentQuestionIndex,
@@ -720,7 +737,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
             setCodeContent(firstQ ? getStarterTemplateForLanguage(firstQ, startLang) : DEFAULT_CODE_BY_LANG[startLang]);
           }
           setMessages([{ role: "ai", content: data.greeting }]);
-          setPhase(data.state?.phase || "greeting");
+          setPhase(data.state?.phase || "introduction");
           setTimeout(() => speak(data.greeting), 500);
         } else {
           throw new Error(data.error || "No greeting received");
@@ -853,16 +870,13 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     }
   };
 
-  // Select a specific question from sequence (honors candidate's selected language)
+  // Select a question from the roadmap. Only the currently active coding
+  // question can be selected — stages and questions cannot be skipped from the UI.
   const handleSelectQuestion = (index: number) => {
     if (!interviewState?.questionPlan?.[index]) return;
+    if (index !== interviewState.currentQuestionIndex) return;
     const q = interviewState.questionPlan[index];
-    setInterviewState((prev) => {
-      if (!prev) return null;
-      const updated = { ...prev, currentQuestionIndex: index, currentQuestion: q.prompt };
-      interviewStateRef.current = updated;
-      return updated;
-    });
+    if (q.type !== "coding" && q.type !== "sql") return;
     const targetLang = q.type === "sql" ? "sql" : selectedLanguage;
     if (q.type === "sql" && selectedLanguage !== "sql") {
       setSelectedLanguage("sql");
@@ -870,51 +884,19 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     setCodeContent(getStarterTemplateForLanguage(q, targetLang));
   };
 
-  // Advance to next interview problem
+  // Ask the interviewer to advance to the next planned question. The engine owns
+  // the transition (including stage changes), so we never move the index locally.
   const handleNextQuestion = () => {
-    if (!interviewState?.questionPlan) return;
-    const nextIdx = interviewState.currentQuestionIndex + 1;
-    if (nextIdx < interviewState.questionPlan.length) {
-      const nextQ = interviewState.questionPlan[nextIdx];
-      const prevQ = interviewState.questionPlan[interviewState.currentQuestionIndex];
-      setInterviewState((prev) => {
-        if (!prev) return null;
-        const solved = Array.from(new Set([...prev.solvedQuestionIds, prevQ.id]));
-        const updated = {
-          ...prev,
-          currentQuestionIndex: nextIdx,
-          solvedQuestionIds: solved,
-          currentQuestion: nextQ.prompt,
-          lastAskedQuestion: nextQ.prompt,
-        };
-        interviewStateRef.current = updated;
-        return updated;
-      });
-      const targetLang = nextQ.type === "sql" ? "sql" : selectedLanguage;
-      if (nextQ.type === "sql" && selectedLanguage !== "sql") {
-        setSelectedLanguage("sql");
-      }
-      setCodeContent(getStarterTemplateForLanguage(nextQ, targetLang));
-      const transitionMsg = `Well done on that question! Let's proceed to problem ${nextIdx + 1}: "${nextQ.title}". Review the requirements on screen and share your initial thoughts.`;
-      setMessages((prev) => [...prev, { role: "ai", content: transitionMsg }]);
-      speak(transitionMsg);
-    }
+    if (!interviewState || isLoading) return;
+    sendMessage("I'd like to move on to the next question.");
   };
 
-  // Submit current problem solution
+  // Submit current problem solution — the AI evaluates it first; only a passing
+  // evaluation marks the question solved inside the engine.
   const handleSubmitSolution = () => {
     if (!interviewState?.questionPlan) return;
     const currentQ = interviewState.questionPlan[interviewState.currentQuestionIndex];
     if (!currentQ) return;
-
-    // Mark current question as solved
-    setInterviewState((prev) => {
-      if (!prev) return null;
-      return {
-        ...prev,
-        solvedQuestionIds: Array.from(new Set([...prev.solvedQuestionIds, currentQ.id])),
-      };
-    });
 
     const msg = `I have finished coding and verified my solution for "${currentQ.title}":\n\n\`\`\`${selectedLanguage}\n${codeContent}\n\`\`\`\n\nExecution Status: ${codeStatus}\nOutput:\n${codeOutput}\n\nPlease evaluate my code correctness, time complexity, and edge cases.`;
     sendMessage(msg);
@@ -939,8 +921,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const difficultyLabel = isResumeMode ? "Tailored to Resume" : ((interviewConfig.difficulty as string) || "Intermediate");
 
   const phaseBadgeLabel: Record<string, string> = {
-    greeting: "Welcome", formality: "Check-in", intro: "Introduction", warmup: "Warm-up",
-    technical: "Core Interview", main: "Core Interview", coding: "Live Coding", closing: "Wrapping Up", done: "Completed"
+    introduction: "Introduction", greeting: "Introduction", formality: "Introduction", intro: "Introduction", warmup: "Introduction",
+    technical: "Technical Questions", main: "Technical Questions",
+    coding: "Coding Test",
+    system_design: "System Design",
+    conclusion: "Final Conclusion", closing: "Final Conclusion",
+    done: "Completed"
   };
 
   return (
@@ -990,6 +976,9 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         </div>
       </header>
 
+      {/* ── Fixed 5-Stage Progress Stepper ── */}
+      {sessionReady && <StageStepper phase={phase} />}
+
       {/* ── Live Timeline Warning Banner ── */}
       {sessionReady && !isEndingSession && timeLeft > 0 && timeLeft <= 120 && (
         <div className={`px-4 py-1.5 text-center text-xs font-medium border-b ${
@@ -1022,7 +1011,6 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                   currentIndex={interviewState.currentQuestionIndex}
                   solvedIds={interviewState.solvedQuestionIds ?? []}
                   onSelectQuestion={handleSelectQuestion}
-                  onNextQuestion={handleNextQuestion}
                   onAskHint={handleAskHint}
                 />
               </div>
@@ -1091,14 +1079,17 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
               <Button
                 variant={view === "code" ? "secondary" : "ghost"}
                 size="sm"
+                disabled={phase !== "coding"}
+                title={phase === "coding" ? "Open the coding workspace" : "Code Workspace unlocks during the Coding Test stage"}
                 onClick={() => {
+                  if (phase !== "coding") return;
                   setView("code");
                   if (!screenShareActive) void startScreenShare();
                 }}
-                className={`h-8 text-xs font-medium rounded-lg ${view === "code" ? "bg-slate-800 text-blue-300" : "text-slate-400 hover:text-slate-200"}`}
+                className={`h-8 text-xs font-medium rounded-lg ${view === "code" ? "bg-slate-800 text-blue-300" : "text-slate-400 hover:text-slate-200"} ${phase !== "coding" ? "opacity-40 cursor-not-allowed" : ""}`}
               >
                 <Code className="h-3.5 w-3.5 mr-1.5" />
-                Code Workspace
+                Code Workspace {phase !== "coding" && <span className="ml-1 text-[10px] opacity-70">(Coding stage)</span>}
               </Button>
             </div>
           </div>
