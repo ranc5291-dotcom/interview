@@ -4,6 +4,7 @@
 const PHONETIC_REPLACEMENTS: [RegExp, string][] = [
   // Brand & common tech names (longer names before generic acronyms)
   [/\bVeyrivo\b/gi, 'Vay-ree-voh'],
+  [/\bZenNat\b/gi, 'Zen Nat'],
   [/\bPostgreSQL\b/gi, 'Postgres Q L'],
   [/\bPostgres\b/gi, 'Postgres'],
   [/\bMySQL\b/gi, 'My sequel'],
