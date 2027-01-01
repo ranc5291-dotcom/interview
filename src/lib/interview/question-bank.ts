@@ -175,7 +175,11 @@ Cover:
   };
 }
 
-function buildTechnicalPool(packs: TopicKnowledgePack[], difficulty: string): PlannedQuestion[] {
+function buildTechnicalPool(
+  packs: TopicKnowledgePack[],
+  difficulty: string,
+  interleavePacks = false
+): PlannedQuestion[] {
   const desired = normalizeDifficulty(difficulty);
   const levelOrder: ('easy' | 'medium' | 'hard')[] = [
     desired,
@@ -183,6 +187,44 @@ function buildTechnicalPool(packs: TopicKnowledgePack[], difficulty: string): Pl
   ];
   const out: PlannedQuestion[] = [];
   const seen = new Set<string>();
+
+  if (interleavePacks && packs.length > 1) {
+    // Interleave across packs so full/multi-section interviews cover breadth
+    // (e.g., backend + frontend + SQL/DBMS) instead of exhausting only the first pack.
+    for (const level of levelOrder) {
+      const queues = packs.map((pack) => ({
+        pack,
+        items: pack.technicalQuestions.filter((q) => q.difficulty === level),
+        cursor: 0,
+      }));
+      let progressed = true;
+      while (progressed) {
+        progressed = false;
+        for (const entry of queues) {
+          while (entry.cursor < entry.items.length) {
+            const q = entry.items[entry.cursor++];
+            if (seen.has(q.id)) continue;
+            seen.add(q.id);
+            out.push({
+              id: q.id,
+              section: entry.pack.section,
+              type: 'conceptual',
+              stage: 'technical',
+              title: q.title,
+              difficulty: q.difficulty,
+              prompt: q.prompt,
+              displayText: `${q.prompt}\n\nAnswer in your own words: explain the mechanism, the key trade-offs, and a concrete example where relevant.`,
+              knowledgePoints: q.answerPoints,
+              followUpProbes: q.followUps,
+            });
+            progressed = true;
+            break;
+          }
+        }
+      }
+    }
+    return out;
+  }
 
   for (const pack of packs) {
     for (const level of levelOrder) {
@@ -262,7 +304,8 @@ function codingQuestionToPlanned(
 
 function buildCodingPool(
   packs: TopicKnowledgePack[],
-  programmingLanguage?: string
+  programmingLanguage?: string,
+  interleavePacks = false
 ): PlannedQuestion[] {
   const configLang = normalizeCodingLanguage(programmingLanguage);
   const out: PlannedQuestion[] = [];
@@ -281,28 +324,82 @@ function buildCodingPool(
     }
   }
 
-  for (const pack of packs) {
-    if (pack.key === 'sql') {
+  if (interleavePacks && packs.length > 1) {
+    // Order queues so the primary pack/language takes slot 1, and SQL (when active)
+    // takes slot 2 — ensuring 45/60-min full interviews include both code and SQL.
+    const orderedPacks =
+      configLang !== 'sql' && packs.some((p) => p.key === 'sql')
+        ? [
+            ...packs.filter((p) => p.key !== 'sql').slice(0, 1),
+            ...packs.filter((p) => p.key === 'sql'),
+            ...packs.filter((p) => p.key !== 'sql').slice(1),
+          ]
+        : packs;
+    const packQueues = orderedPacks.map((pack) => {
+      if (pack.key === 'sql') {
+        return {
+          pack,
+          items: pack.codingQuestionIds
+            .map((id) => getCodingQuestionById(id))
+            .filter((q): q is KnowledgeCodingQuestion => Boolean(q)),
+          cursor: 0,
+        };
+      }
+      const packLang = packLanguage(pack);
+      const isLanguagePack = LANGUAGE_PACK_KEYS.has(pack.key);
+      const items = pack.codingQuestionIds
+        .map((id) => getCodingQuestionById(id))
+        .filter((q): q is KnowledgeCodingQuestion => {
+          if (!q || q.fixedLanguage === 'sql') return false;
+          if (isLanguagePack) {
+            return (
+              codingSupportsLanguage(q, packLang) ||
+              (Boolean(configLang) && configLang !== 'sql' && codingSupportsLanguage(q, configLang))
+            );
+          }
+          return true;
+        });
+      return { pack, items, cursor: 0 };
+    });
+
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const entry of packQueues) {
+        while (entry.cursor < entry.items.length) {
+          const q = entry.items[entry.cursor++];
+          if (!seen.has(q.id)) {
+            push(q, entry.pack);
+            progressed = true;
+            break;
+          }
+        }
+      }
+    }
+  } else {
+    for (const pack of packs) {
+      if (pack.key === 'sql') {
+        for (const id of pack.codingQuestionIds) {
+          const q = getCodingQuestionById(id);
+          if (q) push(q, pack);
+        }
+        continue;
+      }
+
+      const packLang = packLanguage(pack);
+      const isLanguagePack = LANGUAGE_PACK_KEYS.has(pack.key);
+
       for (const id of pack.codingQuestionIds) {
         const q = getCodingQuestionById(id);
-        if (q) push(q, pack);
+        if (!q || q.fixedLanguage === 'sql' || seen.has(q.id)) continue;
+        if (isLanguagePack) {
+          const eligible =
+            codingSupportsLanguage(q, packLang) ||
+            (configLang && configLang !== 'sql' && codingSupportsLanguage(q, configLang));
+          if (!eligible) continue;
+        }
+        push(q, pack);
       }
-      continue;
-    }
-
-    const packLang = packLanguage(pack);
-    const isLanguagePack = LANGUAGE_PACK_KEYS.has(pack.key);
-
-    for (const id of pack.codingQuestionIds) {
-      const q = getCodingQuestionById(id);
-      if (!q || q.fixedLanguage === 'sql' || seen.has(q.id)) continue;
-      if (isLanguagePack) {
-        const eligible =
-          codingSupportsLanguage(q, packLang) ||
-          (configLang && configLang !== 'sql' && codingSupportsLanguage(q, configLang));
-        if (!eligible) continue;
-      }
-      push(q, pack);
     }
   }
 
@@ -315,7 +412,7 @@ function buildCodingPool(
   return out;
 }
 
-function buildDesignPool(packs: TopicKnowledgePack[]): PlannedQuestion[] {
+function buildDesignPool(packs: TopicKnowledgePack[], interleavePacks = false): PlannedQuestion[] {
   const out: PlannedQuestion[] = [];
   const seen = new Set<string>();
 
@@ -338,10 +435,42 @@ function buildDesignPool(packs: TopicKnowledgePack[]): PlannedQuestion[] {
     });
   };
 
-  for (const pack of packs) {
-    for (const id of pack.systemDesignQuestionIds) {
-      const q = getSystemDesignQuestionById(id);
-      if (q) push(q);
+  if (interleavePacks && packs.length > 1) {
+    // Interleave system design questions across packs so database/schema design
+    // appears naturally in full/multi-section interviews alongside general architecture.
+    const orderedPacks = packs.some((p) => p.key === 'sql')
+      ? [
+          ...packs.filter((p) => p.key !== 'sql').slice(0, 1),
+          ...packs.filter((p) => p.key === 'sql'),
+          ...packs.filter((p) => p.key !== 'sql').slice(1),
+        ]
+      : packs;
+    const queues = orderedPacks.map((pack) => ({
+      items: pack.systemDesignQuestionIds
+        .map((id) => getSystemDesignQuestionById(id))
+        .filter((q): q is KnowledgeSystemDesignQuestion => Boolean(q)),
+      cursor: 0,
+    }));
+    let progressed = true;
+    while (progressed) {
+      progressed = false;
+      for (const entry of queues) {
+        while (entry.cursor < entry.items.length) {
+          const q = entry.items[entry.cursor++];
+          if (!seen.has(q.id)) {
+            push(q);
+            progressed = true;
+            break;
+          }
+        }
+      }
+    }
+  } else {
+    for (const pack of packs) {
+      for (const id of pack.systemDesignQuestionIds) {
+        const q = getSystemDesignQuestionById(id);
+        if (q) push(q);
+      }
     }
   }
   // Fill from the full design bank if the topic packs list fewer than needed.
@@ -350,6 +479,8 @@ function buildDesignPool(packs: TopicKnowledgePack[]): PlannedQuestion[] {
 }
 
 export function buildStagePool(stage: QuestionStage, config: PlanConfig): PlannedQuestion[] {
+  const interleavePacks =
+    config.mode === 'full' || (config.focusSections?.length ?? 0) > 1;
   switch (stage) {
     case 'introduction':
       return [buildIntroQuestion(config)];
@@ -360,7 +491,7 @@ export function buildStagePool(stage: QuestionStage, config: PlanConfig): Planne
         focusSections: config.focusSections,
         programmingLanguage: config.programmingLanguage,
       });
-      return buildTechnicalPool(packs, config.difficulty);
+      return buildTechnicalPool(packs, config.difficulty, interleavePacks);
     }
     case 'coding': {
       const packs = resolveTopicPacks({
@@ -369,7 +500,7 @@ export function buildStagePool(stage: QuestionStage, config: PlanConfig): Planne
         focusSections: config.focusSections,
         programmingLanguage: config.programmingLanguage,
       });
-      return buildCodingPool(packs, config.programmingLanguage);
+      return buildCodingPool(packs, config.programmingLanguage, interleavePacks);
     }
     case 'system_design': {
       const packs = resolveTopicPacks({
@@ -378,7 +509,7 @@ export function buildStagePool(stage: QuestionStage, config: PlanConfig): Planne
         focusSections: config.focusSections,
         programmingLanguage: config.programmingLanguage,
       });
-      return buildDesignPool(packs);
+      return buildDesignPool(packs, interleavePacks);
     }
     default:
       return [];
