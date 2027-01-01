@@ -14,8 +14,12 @@ import { StageStepper } from "@/components/interview/StageStepper";
 import { InterviewAvatar } from "@/components/interview/InterviewAvatar";
 import { InterviewStartupDialog } from "@/components/interview/InterviewStartupDialog";
 import { useVoiceRecorder } from "@/hooks/useVoiceRecorder";
+import { avatarSpeech } from "@/lib/avatar/speech-controller";
+import { decodeWordTimings } from "@/lib/avatar/tts-timing";
+import type { SpeechWordTiming } from "@/lib/avatar/visemes";
 
 interface Message { role: "ai" | "user"; content: string; }
+interface NeuralSpeechChunk { blob: Blob; words: SpeechWordTiming[]; }
 
 const DEFAULT_CODE_BY_LANG: Record<string, string> = {
   javascript: `// JavaScript / Node.js
@@ -224,6 +228,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   // Stops any neural audio currently playing from the FastAPI voice backend.
   const stopNeuralAudio = useCallback(() => {
+    avatarSpeech.endSpeech();
     const audio = audioRef.current;
     if (audio) {
       audio.onended = null;
@@ -431,7 +436,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   // --- TTS: Neural Backend Voice with Browser Fallback ---
 
-  const fetchNeuralChunk = useCallback(async (text: string): Promise<Blob> => {
+  const fetchNeuralChunk = useCallback(async (text: string): Promise<NeuralSpeechChunk> => {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 20_000);
     try {
@@ -443,11 +448,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       });
       if (!res.ok) throw new Error(`Neural TTS HTTP ${res.status}`);
       const contentType = res.headers.get("content-type") || "";
+      const words = decodeWordTimings(res.headers.get("x-tts-words"));
       const blob = await res.blob();
       if (!blob.size || (!contentType.includes("audio") && blob.type !== "audio/mpeg")) {
         throw new Error("Neural TTS returned non-audio content");
       }
-      return blob;
+      return { blob, words };
     } finally {
       clearTimeout(timeout);
     }
@@ -475,9 +481,15 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       isAiSpeakingRef.current = true;
       const wordCount = cleanText.trim().split(/\s+/).filter(Boolean).length || 1;
       const estimatedMs = Math.min(9000, Math.max(1200, wordCount * 220));
+      // Muted TTS: still lip-sync the avatar to a text-timed silent performance.
+      avatarSpeech.startSyntheticSpeech(
+        cleanText || "Hello, I am ready when you are.",
+        estimatedMs
+      );
       ttsFallbackTimerRef.current = setTimeout(() => {
         ttsFallbackTimerRef.current = null;
         if (!isCurrent()) return;
+        avatarSpeech.endSpeech();
         isAiSpeakingRef.current = false;
         setAvatarState("idle");
         if (onComplete) {
@@ -501,6 +513,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     const handleAllDone = () => {
       if (!isCurrent() || completed) return;
       completed = true;
+      avatarSpeech.endSpeech();
       if (ttsWatchdogRef.current) {
         clearTimeout(ttsWatchdogRef.current);
         ttsWatchdogRef.current = null;
@@ -527,6 +540,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     // Browser speechSynthesis fallback (used when the FastAPI neural backend is offline)
     const startBrowserTts = (textToSpeak: string) => {
       if (!isCurrent() || completed) return;
+      avatarSpeech.endSpeech();
       if (
         !textToSpeak.trim() ||
         !isTtsRef.current ||
@@ -577,10 +591,15 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           if (!isCurrent() || completed) return;
           isAiSpeakingRef.current = true;
           setAvatarState("speaking");
+          // Browser voices do not expose word boundaries; estimate per-chunk
+          // timing from the text so the mouth still tracks the sentence.
+          const chunkDurationMs = Math.min(30_000, Math.max(900, chunk.length * 68 + 350));
+          avatarSpeech.startSyntheticSpeech(chunk, chunkDurationMs);
         };
 
         utterance.onend = () => {
           if (!isCurrent() || completed) return;
+          avatarSpeech.endSpeech();
           if (ttsWatchdogRef.current) {
             clearTimeout(ttsWatchdogRef.current);
             ttsWatchdogRef.current = null;
@@ -595,6 +614,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
         utterance.onerror = () => {
           if (!isCurrent() || completed) return;
+          avatarSpeech.endSpeech();
           if (ttsWatchdogRef.current) {
             clearTimeout(ttsWatchdogRef.current);
             ttsWatchdogRef.current = null;
@@ -624,16 +644,22 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     const runNeuralTts = async () => {
       const chunks = splitTextIntoSpeechChunks(cleanText, 210);
       let spokenUpTo = -1;
-      let nextBlobPromise: Promise<Blob> | null = null;
+      let nextChunkPromise: Promise<NeuralSpeechChunk> | null = null;
 
-      const playBlob = (blob: Blob, estimateMs: number) =>
-        new Promise<void>((resolve, reject) => {
+      const playChunk = async (chunk: NeuralSpeechChunk, chunkText: string, estimateMs: number) => {
+        if (!isCurrent() || !isTtsRef.current || completed) return;
+        // Decode the MP3 once to extract its real loudness envelope, so the
+        // mouth follows actual voice amplitude as well as word timings.
+        const decode = await avatarSpeech.analyzeAudioBlob(chunk.blob);
+        if (!isCurrent() || !isTtsRef.current || completed) return;
+
+        await new Promise<void>((resolve, reject) => {
           if (!isCurrent() || !isTtsRef.current || completed) {
             resolve();
             return;
           }
 
-          const url = URL.createObjectURL(blob);
+          const url = URL.createObjectURL(chunk.blob);
           const audio = new Audio(url);
           audio.preload = "auto";
           audioRef.current = audio;
@@ -674,16 +700,27 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
             setAvatarState("speaking");
           };
 
+          // Start the avatar plan with the exact word timings from the backend
+          // and bind it to this audio element's playback clock.
+          avatarSpeech.startNeuralChunk({
+            text: chunkText,
+            words: chunk.words,
+            durationMs: decode?.durationMs ?? null,
+            audio,
+            decode,
+          });
+
           audio.play().catch((err) => {
             settle(err instanceof Error ? err : new Error("Audio playback blocked"));
           });
         });
+      };
 
       try {
-        nextBlobPromise = fetchNeuralChunk(chunks[0]);
+        nextChunkPromise = fetchNeuralChunk(chunks[0]);
         for (let i = 0; i < chunks.length; i++) {
           if (!isCurrent() || !isTtsRef.current || completed) return;
-          const blob = await nextBlobPromise!;
+          const chunk = await nextChunkPromise!;
           if (!isCurrent() || !isTtsRef.current || completed) return;
 
           // Prefetch the next sentence while the current one plays.
@@ -692,11 +729,11 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           if (followingPromise) void followingPromise.catch(() => undefined);
 
           const estimateMs = Math.min(60000, Math.max(15000, chunks[i].length * 240 + 8000));
-          await playBlob(blob, estimateMs);
+          await playChunk(chunk, chunks[i], estimateMs);
           if (!isCurrent() || !isTtsRef.current || completed) return;
           spokenUpTo = i;
           if (i === 0) setVoiceEngine("neural");
-          nextBlobPromise = followingPromise;
+          nextChunkPromise = followingPromise;
         }
         if (isCurrent() && !completed) handleAllDone();
       } catch (err) {
