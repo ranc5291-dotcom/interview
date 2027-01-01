@@ -11,7 +11,7 @@ import {
 } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 import { InterviewAvatar } from "./InterviewAvatar";
-import { CameraOff, MonitorUp, Sparkles, Video, CheckCircle2 } from "lucide-react";
+import { CameraOff, MonitorUp, Sparkles, Video, CheckCircle2, Maximize2 } from "lucide-react";
 
 type Props = {
   open: boolean;
@@ -137,6 +137,10 @@ export function InterviewStartupDialog({ open, onBegin, topic }: Props) {
           <div className="flex items-center gap-2">
             <MonitorUp className="h-3.5 w-3.5 text-amber-400 shrink-0" />
             <span>Interactive Code Workspace: Screen sharing & live proctoring active (copy/paste disabled).</span>
+          </div>
+          <div className="flex items-center gap-2">
+            <Maximize2 className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+            <span>The interview starts in fullscreen mode automatically (a Fullscreen button stays available in the top bar).</span>
           </div>
         </div>
 
