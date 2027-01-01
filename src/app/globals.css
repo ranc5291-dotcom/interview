@@ -316,52 +316,64 @@
 }
 
 /* ── Photorealistic human interviewer avatar ── */
-@keyframes avatar-photo-breathe {
+/* ── Real human interviewer avatar (ZenNat) ── */
+@keyframes avatar-hr-breathe {
   0%,
   100% {
-    transform: scale(1.02);
-  }
-  50% {
-    transform: scale(1.045);
-  }
-}
-
-@keyframes avatar-photo-talk {
-  0%,
-  100% {
-    transform: scale(1.03) translateY(0);
-  }
-  50% {
-    transform: scale(1.065) translateY(-1px);
-  }
-}
-
-@keyframes avatar-photo-listen {
-  0%,
-  100% {
-    transform: scale(1.03);
-  }
-  50% {
     transform: scale(1.015);
   }
+  50% {
+    transform: scale(1.04);
+  }
 }
 
-.avatar-photo-idle {
-  animation: avatar-photo-breathe 6s ease-in-out infinite;
+@keyframes avatar-hr-nod {
+  0%,
+  100% {
+    transform: scale(1.02) translateY(0) rotate(0deg);
+  }
+  25% {
+    transform: scale(1.025) translateY(1.5px) rotate(0.6deg);
+  }
+  60% {
+    transform: scale(1.022) translateY(-0.5px) rotate(-0.4deg);
+  }
+  80% {
+    transform: scale(1.024) translateY(1px) rotate(0.35deg);
+  }
 }
 
-.avatar-photo-speaking {
-  animation: avatar-photo-talk 1.6s ease-in-out infinite;
+@keyframes avatar-hr-think {
+  0%,
+  100% {
+    transform: scale(1.02) translateY(0) rotate(0deg);
+  }
+  50% {
+    transform: scale(1.03) translateY(-1px) rotate(-1.3deg);
+  }
+}
+
+.avatar-hr-idle {
+  animation: avatar-hr-breathe 6s ease-in-out infinite;
+}
+
+/* Speaking uses the live-action clip; a very subtle breathing scale keeps the
+   frame alive even if the clip is momentarily buffering. */
+.avatar-hr-speaking {
+  animation: avatar-hr-breathe 5s ease-in-out infinite;
   will-change: transform;
 }
 
-.avatar-photo-listening {
-  animation: avatar-photo-listen 2.6s ease-in-out infinite;
+.avatar-hr-listening {
+  animation: avatar-hr-nod 3.4s ease-in-out infinite;
+  will-change: transform;
 }
 
-.avatar-photo-thinking {
-  filter: saturate(0.85) brightness(0.92);
+.avatar-hr-thinking {
+  animation: avatar-hr-think 4.6s ease-in-out infinite;
+  filter: saturate(0.88) brightness(0.94);
   transition: filter 300ms ease;
+  will-change: transform;
 }
 
 @keyframes human-eq {
@@ -380,9 +392,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .avatar-photo-idle,
-  .avatar-photo-speaking,
-  .avatar-photo-listening,
+  .avatar-hr-idle,
+  .avatar-hr-speaking,
+  .avatar-hr-listening,
+  .avatar-hr-thinking,
   .human-eq-bar {
     animation: none !important;
   }
