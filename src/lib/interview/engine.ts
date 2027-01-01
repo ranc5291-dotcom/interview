@@ -26,6 +26,7 @@ import {
   formatStructuredResumeForPrompt,
   type StructuredResume,
 } from './resume-parser';
+import { hasSubstantiveCode } from '../code/code-analysis';
 
 // --- Core Types ---
 
@@ -73,6 +74,17 @@ export interface ConversationMessage {
   content: string;
 }
 
+/** Snapshot of the candidate's coding workspace shared with the interviewer. */
+export interface CodeContextInput {
+  questionId?: string;
+  language?: string;
+  code: string;
+  output?: string;
+  status?: string;
+  /** True when the candidate clicked Submit Solution (as opposed to a chat turn). */
+  submitted?: boolean;
+}
+
 export interface QuestionRecord {
   question: string;
   answer: string;
@@ -102,6 +114,8 @@ export interface InterviewState {
   questionAsked: boolean;
   /** Number of candidate attempts evaluated on the currently active question. */
   attemptsOnCurrentQuestion: number;
+  /** Coding question IDs for which a code-understanding follow-up was already asked. */
+  codeExplanationAskedIds?: string[];
 }
 
 export interface AnswerEvaluation {
@@ -166,6 +180,7 @@ type TurnDirectiveKind =
   | 'intro_transition'
   | 'ask_question'
   | 'follow_up'
+  | 'code_explanation'
   | 'idk_retry'
   | 'advance_question'
   | 'idk_advance'
@@ -195,6 +210,7 @@ interface TurnDirective {
   stageChanged?: boolean;
   afterIdk?: boolean;
   skipped?: boolean;
+  codeContext?: CodeContextInput;
 }
 
 const MAX_ATTEMPTS_PER_QUESTION = 3;
@@ -260,11 +276,18 @@ function describeDirective(d: TurnDirective): string {
 
     case 'ask_question': {
       const action = d.resultPhase === 'coding' ? 'coding_prompt' : d.resultPhase === 'system_design' ? 'system_design_prompt' : 'ask_technical';
-      return `TASK: Present and ask the active scheduled ${questionLabel(d.resultPhase)} question now in natural spoken words: "${targetPrompt}". The candidate can see the full text on screen, so keep your spoken version crisp and do NOT reveal hints or reference notes. Ask only this one question. ${setLine} (action: "${action}")`;
+      const codingNote =
+        d.resultPhase === 'coding'
+          ? ' Briefly remind them to implement the solution in the code workspace, run it, and submit it so you can ask about their implementation, complexity, and edge cases.'
+          : '';
+      return `TASK: Present and ask the active scheduled ${questionLabel(d.resultPhase)} question now in natural spoken words: "${targetPrompt}".${codingNote} The candidate can see the full text on screen, so keep your spoken version crisp and do NOT reveal hints or reference notes. Ask only this one question. ${setLine} (action: "${action}")`;
     }
 
     case 'follow_up':
       return `TASK: The candidate's last answer is INCOMPLETE. In one sentence, respond to what they actually said (use the evaluation notes: affirm what was right and/or name the single most important gap WITHOUT revealing the full answer). Then ask ONE sharp, specific follow-up that probes that exact missing piece. Do NOT move to a different question or stage, and do NOT repeat the entire original question verbatim. ${setLine} (action: "follow_up")`;
+
+    case 'code_explanation':
+      return `TASK: The candidate just submitted code for the active coding question (see CODE UNDER REVIEW below for the exact program they wrote). In ONE sentence, respond to their actual implementation — acknowledge something specific they did (or name the single most important correctness issue from the evaluation notes WITHOUT revealing the full solution). Then ask ONE concise question that checks their own understanding of the program THEY wrote: for example why they chose that approach or data structure, how a specific part of their code works, its time/space complexity, or how it handles a specific edge case. Reference their actual function name, variable, or line logic. Do NOT advance to the next question or stage yet. ${setLine} (action: "code_review")`;
 
     case 'idk_retry':
       return `TASK: The candidate said they do not know the answer to the active question. Reassure them briefly. Then give a concise 2-sentence plain-English explanation of the core concept behind "${target?.title ?? 'the question'}" (accurate, no long code dump) and ask ONE easier, narrower question on the SAME topic so they get a fair chance. Do NOT move to the next scheduled question yet. ${setLine} (action: "follow_up")`;
@@ -354,6 +377,18 @@ ${activeQuestion.followUpProbes?.length ? `- Suggested follow-up probes: ${activ
 ${activeQuestion.interviewerNote ? `- Interviewer note: ${activeQuestion.interviewerNote}` : ''}`
     : 'ACTIVE SCHEDULED QUESTION: none — the planned questions are complete.';
 
+  const codeReviewBlock = directive.codeContext?.code?.trim()
+    ? `CODE UNDER REVIEW — SUBMITTED BY THE CANDIDATE (quote identifiers/line logic; never read the whole code aloud):
+- Language: ${directive.codeContext.language || activeQuestion?.language || config.programmingLanguage || 'unknown'}
+- Execution status: ${directive.codeContext.status || 'not run'}
+- Execution output: ${(directive.codeContext.output || '(none)').slice(0, 700)}
+- Candidate's code:
+"""
+${directive.codeContext.code.slice(0, 3500)}
+"""
+`
+    : '';
+
   const evaluationBlock = evaluation
     ? `EVALUATION OF THE CANDIDATE'S LAST ANSWER (private notes — NEVER read scores or these notes aloud):
 Question just evaluated: "${(state.lastAskedQuestion || activeQuestion?.prompt || 'Recent question').slice(0, 280)}"
@@ -434,6 +469,7 @@ ${describeDirective(directive)}
 
 ${activeBlock}
 
+${codeReviewBlock}
 ${evaluationBlock}
 ${coveredSummary}
 ${strengths.length > 0 ? `Observed candidate strengths: ${strengths.slice(-4).join(', ')}` : ''}
@@ -461,7 +497,7 @@ ${knowledgeBlock}
 === DOMAIN ACCURACY GUIDELINES ===
 - SQL: verify joins (LEFT JOIN filters in ON vs WHERE), GROUP BY/HAVING, NULL semantics, window functions (ROW_NUMBER/RANK/DENSE_RANK), ties, ties/empty sets, indexes and EXPLAIN reasoning.
 - SYSTEM DESIGN: push for requirements, concrete numbers (QPS/storage/latency), API/data model, components, caching, queues, partitioning, consistency trade-offs, and failure modes. Reject buzzword hand-waving.
-- DSA & CODING: verify logic by tracing samples; check target time/space complexity, edge cases (empty input, duplicates, overflow, null), and whether the code is TODO stub only. The starter code on screen is only a stub — a real solution must be written.
+- DSA & CODING: verify logic by tracing samples; check target time/space complexity, edge cases (empty input, duplicates, overflow, null), and whether the code is TODO stub only. The starter code on screen is only a stub — a real solution must be written. When the candidate submits code, ALWAYS ask at least one question about THEIR program (approach, why that data structure, how a specific line works, complexity, or edge case) using the CODE UNDER REVIEW block before moving on — never accept a submitted solution without probing their understanding.
 - LANGUAGES: check language-specific pitfalls (Node event loop/streams, JS closures/this/async ordering, TS type system and narrowing, Python GIL/generators, Java JVM/collections/concurrency, Go goroutines/slices/maps, C/C++ pointers/memory/RAII/move semantics, React hooks/reconciliation).
 - BEHAVIORAL: enforce specific STAR stories with personal ownership and measurable outcomes; probe vague claims.
 - CODE REVIEW: cite the candidate's actual code and execution output; call out concrete bugs, complexity, and edge cases.
@@ -511,6 +547,7 @@ export function createInterviewState(config: InterviewConfig): InterviewState {
     solvedQuestionIds: [],
     questionAsked: false,
     attemptsOnCurrentQuestion: 0,
+    codeExplanationAskedIds: [],
   };
 }
 
@@ -583,6 +620,9 @@ export function normalizeInterviewState(state: InterviewState): InterviewState {
     currentQuestion: terminal ? null : (active?.prompt ?? state.currentQuestion ?? null),
     lastAskedQuestion: terminal ? null : (state.lastAskedQuestion ?? null),
     questionsCount: state.questionsCount ?? (state.questionsAsked?.length ?? 0),
+    codeExplanationAskedIds: Array.isArray(state.codeExplanationAskedIds)
+      ? state.codeExplanationAskedIds.filter((value): value is string => typeof value === 'string')
+      : [],
   };
 }
 
@@ -819,7 +859,8 @@ export async function processConversation(
   provider: AIProvider,
   stateInput: InterviewState,
   userMessage: string,
-  remainingSeconds?: number
+  remainingSeconds?: number,
+  codeContext?: CodeContextInput
 ): Promise<{ aiResponse: string; updatedState: InterviewState; evaluation?: AnswerEvaluation }> {
   let state = normalizeInterviewState(stateInput);
   const localIntent = detectMessageIntent(userMessage);
@@ -857,6 +898,7 @@ export async function processConversation(
   const questionAsked = state.questionAsked;
   let attempts = state.attemptsOnCurrentQuestion;
   let solved = [...state.solvedQuestionIds];
+  let codeExplanationAsked = [...(state.codeExplanationAskedIds ?? [])];
   const questionsLog = [...state.questionsAsked];
   let strengths = [...state.strengths];
   let weaknesses = [...state.weaknesses];
@@ -896,7 +938,7 @@ export async function processConversation(
   });
 
   const stayDirective = (
-    kind: 'follow_up' | 'idk_retry' | 'repeat_question',
+    kind: 'follow_up' | 'idk_retry' | 'repeat_question' | 'code_explanation',
     active: PlannedQuestion,
     extra: Partial<TurnDirective> = {}
   ): TurnDirective => ({
@@ -1089,6 +1131,13 @@ export async function processConversation(
     } else {
       // Real answer: evaluate against the active scheduled question, then decide follow-up vs advance.
       const questionBeingAnswered = state.lastAskedQuestion || active.prompt;
+      const isCodingQuestion = active.type === 'coding' || active.type === 'sql';
+      const isCodeSubmission =
+        Boolean(codeContext?.submitted) &&
+        isCodingQuestion &&
+        hasSubstantiveCode(codeContext?.code) &&
+        !codeExplanationAsked.includes(active.id);
+
       try {
         evaluation = await evaluateAnswer(
           provider,
@@ -1096,7 +1145,8 @@ export async function processConversation(
           userMessage,
           state.config,
           currentDifficulty,
-          active
+          active,
+          codeContext
         );
       } catch (e) {
         console.error('Answer evaluation error:', e);
@@ -1117,7 +1167,15 @@ export async function processConversation(
           evaluation.relevance >= 6 &&
           !evaluation.followUpNeeded;
 
-        if (passed) {
+        if (isCodeSubmission) {
+          // Always probe the candidate's own implementation before moving on.
+          codeExplanationAsked = [...codeExplanationAsked, active.id];
+          attempts = 0;
+          directive = {
+            ...stayDirective('code_explanation', active, { evaluation, answerPassed: false }),
+            codeContext,
+          };
+        } else if (passed) {
           markSolved(active.id);
           directive = directiveForNext(active, index + 1, {
             kind: 'advance_question',
@@ -1136,6 +1194,14 @@ export async function processConversation(
         } else {
           directive = stayDirective('follow_up', active, { evaluation, answerPassed: false });
         }
+      } else if (isCodeSubmission) {
+        // Even if the evaluator is unavailable, still ask about the submitted program.
+        codeExplanationAsked = [...codeExplanationAsked, active.id];
+        attempts = 0;
+        directive = {
+          ...stayDirective('code_explanation', active, { answerPassed: false }),
+          codeContext,
+        };
       } else {
         // Evaluator unavailable: still move the conversation forward after bounded attempts.
         if (attempts >= MAX_ATTEMPTS_PER_QUESTION) {
@@ -1294,6 +1360,7 @@ export async function processConversation(
     solvedQuestionIds: solved,
     questionAsked: finalQuestionAsked,
     attemptsOnCurrentQuestion: nextAttempts,
+    codeExplanationAskedIds: codeExplanationAsked,
   };
 
   return { aiResponse, updatedState: finalState, evaluation };
@@ -1307,11 +1374,22 @@ async function evaluateAnswer(
   answer: string,
   config: InterviewConfig,
   difficulty: Difficulty,
-  activeQuestion: PlannedQuestion
+  activeQuestion: PlannedQuestion,
+  codeContext?: CodeContextInput
 ): Promise<AnswerEvaluation> {
   const referencePoints = activeQuestion.knowledgePoints?.slice(0, 14) ?? [];
   const isCoding = activeQuestion.type === 'coding' || activeQuestion.type === 'sql';
   const stage = activeQuestion.stage ?? inferQuestionStage(activeQuestion);
+  const submittedCodeBlock = codeContext?.code?.trim()
+    ? `SUBMITTED CODE / PROGRAM UNDER DISCUSSION (exact code the candidate wrote in the workspace; language: ${codeContext.language || activeQuestion.language || 'unknown'}):
+"""
+${codeContext.code.slice(0, 3500)}
+"""
+Execution status: ${codeContext.status || 'not run'}
+Execution output:
+${(codeContext.output || '(none)').slice(0, 900)}
+`
+    : '';
 
   const evalPrompt = `You are a rigorous senior technical interviewer grading a candidate's answer to ONE specific interview question.
 Evaluate the answer FAIRLY and ACCURATELY against the SPECIFIC question asked. Do NOT penalize the candidate for omitting parts of the broader topic that were not asked, and do NOT reward confident buzzwords without substance.
@@ -1325,7 +1403,7 @@ ${isCoding ? `Problem Statement (as shown to candidate):\n${activeQuestion.displ
 Exact Question / Follow-up Being Answered: ${question}
 Candidate Answer:
 ${answer}
-${referencePoints.length > 0 ? `\nREFERENCE ANSWER POINTS (private grading guide — use to judge correctness and completeness; the candidate may phrase things differently and still be right):\n${referencePoints.map((p) => `- ${p}`).join('\n')}\n` : ''}
+${submittedCodeBlock ? `\n${submittedCodeBlock}\n` : ''}${referencePoints.length > 0 ? `\nREFERENCE ANSWER POINTS (private grading guide — use to judge correctness and completeness; the candidate may phrase things differently and still be right):\n${referencePoints.map((p) => `- ${p}`).join('\n')}\n` : ''}
 Grading rules:
 - Accuracy (0-10): technical correctness of what they actually said. Check mechanisms and logic. Do not reward confident buzzwords. Reward accurate statements that differ in wording from the reference.
 - Relevance (0-10): did this answer address the SPECIFIC question asked?
@@ -1336,7 +1414,7 @@ Grading rules:
 - Vague hand-waving without mechanism, concrete detail, numbers, or trade-offs: cap accuracy and completeness at 5.
 - Partially correct: set followUpNeeded true and name the SINGLE most important missing concept in weaknesses and followUpReason.
 - If fully correct and thorough: followUpNeeded false unless one critical edge case/limitation is still untested.
-${isCoding ? `- CODING/CODE REVIEW: Verify the candidate's code logic by tracing it on examples; check target time/space complexity, edge cases (empty input, duplicates, overflow, null), and whether the code is a real implementation (not the TODO starter stub). If they only describe an approach without the required code/algorithm details, mark incomplete. If they provided code with a correctness bug, name the exact bug and keep accuracy below 6. Execution output may be included — use it as evidence but still verify correctness yourself.\n` : ''}
+${isCoding ? `- CODING/CODE REVIEW: Verify the candidate's code logic by tracing it on examples; check target time/space complexity, edge cases (empty input, duplicates, overflow, null), and whether the code is a real implementation (not the TODO starter stub). If they only describe an approach without the required code/algorithm details, mark incomplete. If they provided code with a correctness bug, name the exact bug and keep accuracy below 6. Execution output may be included — use it as evidence but still verify correctness yourself. When the question asks the candidate to explain the program they wrote (approach, data structure choice, how a specific part works, complexity, or edge cases), judge the answer against the SUBMITTED CODE above and require a concrete, technically correct explanation tied to their actual implementation.\n` : ''}
 - Strengths and weaknesses must be concrete and tied to the candidate's own words (quote or paraphrase). Never use generic filler.
 - recommendedDifficulty: the difficulty you would use next given this performance.
 
