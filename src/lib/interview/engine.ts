@@ -320,7 +320,7 @@ function buildInterviewerSystemPrompt(
     focusSections: config.focusSections,
     programmingLanguage: config.programmingLanguage,
   });
-  const knowledgeBlock = buildKnowledgePromptBlock(packs, { maxChars: 3800 });
+  const knowledgeBlock = buildKnowledgePromptBlock(packs, { maxChars: 2600 });
   const topicGuidance = buildTopicGuidance(config.topic, packs);
   const stageLabel = questionLabel(directive.responsePhase);
   const stageIdx = getStageIndex(directive.responsePhase);
@@ -383,7 +383,7 @@ Evaluator note: ${evaluation.feedback}`
   const hasResume = Boolean(config.structuredResume || (config.resumeText && config.resumeText.trim().length > 40));
   const formattedResume = hasResume ? formatStructuredResumeForPrompt(config.structuredResume, config.resumeText) : '';
   const resumeBlock = hasResume
-    ? `CANDIDATE RESUME (verified extracted data — use exact projects, roles, skills, education, and metrics; never invent resume facts):\n"""\n${formattedResume.slice(0, 6000)}\n"""\n`
+    ? `CANDIDATE RESUME (verified extracted data — use exact projects, roles, skills, education, and metrics; never invent resume facts):\n"""\n${formattedResume.slice(0, 4000)}\n"""\n`
     : '';
   const modeResumeNote = config.mode === 'resume' && hasResume
     ? `RESUME-BASED INTERVIEW INSTRUCTIONS:
@@ -653,9 +653,9 @@ Respond ONLY with valid JSON:
           { role: 'user', content: prompt },
         ],
         temperature: attempt === 0 ? 0.3 : 0.15,
-        maxTokens: 3600,
+        maxTokens: 2600,
         jsonMode: true,
-        reasoningEffort: 'medium',
+        reasoningEffort: 'low',
       });
 
       const parsed = safeParseJSON<{ questions?: Partial<PlannedQuestion>[] }>(result.content);
@@ -1157,9 +1157,9 @@ export async function processConversation(
   const systemPrompt = buildInterviewerSystemPrompt(promptState, remainingSeconds, directive);
   const llmMessages = [
     { role: 'system' as const, content: systemPrompt },
-    ...updatedConversation.slice(-20).map((m) => ({
+    ...updatedConversation.slice(-14).map((m) => ({
       role: m.role as 'user' | 'assistant',
-      content: m.content,
+      content: m.content.slice(0, 1600),
     })),
   ];
 
@@ -1169,10 +1169,10 @@ export async function processConversation(
   try {
     const result = await provider.complete({
       messages: llmMessages,
-      temperature: 0.45,
-      maxTokens: 1600,
+      temperature: 0.4,
+      maxTokens: 700,
       jsonMode: true,
-      reasoningEffort: 'medium',
+      reasoningEffort: 'low',
     });
 
     parsed = safeParseJSON<StructuredInterviewerResponse>(result.content);
@@ -1202,14 +1202,15 @@ export async function processConversation(
             role: 'system',
             content: `You are Sarah Jenkins, a sharp Staff Technical Interviewer at Veyrivo AI conducting a ${state.config.difficulty} interview on ${state.config.topic}. Current stage: ${questionLabel(directive.responsePhase)}. Follow this instruction strictly: ${describeDirective(directive)}${fbTarget}${fbEval}\nReply in natural spoken English (2–4 sentences), plain text only — no JSON, no markdown.`,
           },
-          ...updatedConversation.slice(-12).map((m) => ({
+          ...updatedConversation.slice(-10).map((m) => ({
             role: m.role as 'user' | 'assistant',
-            content: m.content,
+            content: m.content.slice(0, 1200),
           })),
         ],
-        temperature: 0.45,
-        maxTokens: 1200,
+        temperature: 0.4,
+        maxTokens: 450,
         jsonMode: false,
+        reasoningEffort: 'low',
       });
       aiResponse = retry.content.trim();
     } catch {
@@ -1352,13 +1353,13 @@ Respond ONLY with valid JSON:
       { role: 'user', content: evalPrompt },
     ],
     temperature: 0.2,
-    maxTokens: 1200,
+    maxTokens: 650,
     jsonMode: true,
-    reasoningEffort: 'high',
+    reasoningEffort: 'low',
   });
 
   const parsed = safeParseJSON<AnswerEvaluation>(result.content);
-  if (!parsed || typeof parsed.accuracy !== 'number') {
+  if (!parsed || (typeof parsed.accuracy !== 'number' && typeof parsed.accuracy !== 'string')) {
     return {
       accuracy: 5,
       relevance: 6,
@@ -1372,12 +1373,14 @@ Respond ONLY with valid JSON:
       feedback: 'Answer could not be fully evaluated; provide a concrete example with trade-offs.',
     };
   }
+
+  const accuracy = coerceScore(parsed.accuracy, 5);
   return {
     ...parsed,
-    accuracy: Math.max(0, Math.min(10, Math.round(parsed.accuracy))),
-    relevance: Math.max(0, Math.min(10, Math.round(parsed.relevance ?? parsed.accuracy))),
-    completeness: Math.max(0, Math.min(10, Math.round(parsed.completeness ?? parsed.accuracy))),
-    communication: Math.max(0, Math.min(10, Math.round(parsed.communication ?? 7))),
+    accuracy,
+    relevance: coerceScore(parsed.relevance, accuracy),
+    completeness: coerceScore(parsed.completeness, accuracy),
+    communication: coerceScore(parsed.communication, 7),
     strengths: Array.isArray(parsed.strengths) ? parsed.strengths.filter(Boolean).slice(0, 4) : [],
     weaknesses: Array.isArray(parsed.weaknesses) ? parsed.weaknesses.filter(Boolean).slice(0, 4) : [],
     followUpNeeded: Boolean(parsed.followUpNeeded),
@@ -1387,6 +1390,26 @@ Respond ONLY with valid JSON:
       : difficulty,
     feedback: parsed.feedback || '',
   };
+}
+
+/** Accepts numeric scores, numeric strings, or descriptive labels from any model. */
+function coerceScore(value: unknown, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    return Math.max(0, Math.min(10, Math.round(value)));
+  }
+  if (typeof value === 'string') {
+    const t = value.trim().toLowerCase();
+    const direct = Number.parseFloat(t);
+    if (Number.isFinite(direct)) return Math.max(0, Math.min(10, Math.round(direct)));
+    const words: Record<string, number> = {
+      zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
+      six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
+      none: 0, poor: 2, low: 3, weak: 3, partial: 5, fair: 5, average: 5, moderate: 6, medium: 6,
+      good: 7, strong: 8, high: 8, excellent: 9, very: 9, outstanding: 9, perfect: 10,
+    };
+    if (t in words) return words[t];
+  }
+  return Math.max(0, Math.min(10, Math.round(fallback)));
 }
 
 // --- Initial Greeting Generator ---
@@ -1428,8 +1451,9 @@ Instructions:
         { role: 'user', content: prompt },
       ],
       temperature: 0.7,
-      maxTokens: 1000,
+      maxTokens: 320,
       jsonMode: false,
+      reasoningEffort: 'low',
     });
 
     const greeting = result.content.trim();
