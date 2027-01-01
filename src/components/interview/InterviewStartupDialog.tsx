@@ -87,7 +87,7 @@ export function InterviewStartupDialog({ open, onBegin, topic }: Props) {
           {/* AI Avatar Clone Card */}
           <div className="flex flex-col items-center justify-center p-3 rounded-xl bg-slate-900/80 border border-slate-800">
             <span className="text-xs font-semibold text-slate-300 mb-2">Interviewer (AI Clone)</span>
-            <InterviewAvatar state="idle" name="Sarah Jenkins" compact />
+            <InterviewAvatar state="idle" name="ZenNat" compact />
           </div>
 
           {/* Candidate Camera Preview */}
