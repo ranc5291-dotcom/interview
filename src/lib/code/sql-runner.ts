@@ -1,10 +1,16 @@
+import path from 'node:path';
 import initSqlJs, { Database, type SqlJsStatic, type SqlValue } from 'sql.js';
 
 let sqlPromise: Promise<SqlJsStatic> | null = null;
 
 function getSqlJs() {
   if (!sqlPromise) {
-    sqlPromise = initSqlJs();
+    // Resolve the wasm binary from the project's node_modules. The default
+    // resolution fails when the route is bundled by Turbopack in dev.
+    const distDir = path.join(process.cwd(), 'node_modules', 'sql.js', 'dist');
+    sqlPromise = initSqlJs({
+      locateFile: (file: string) => path.join(distDir, file),
+    });
   }
   return sqlPromise;
 }
