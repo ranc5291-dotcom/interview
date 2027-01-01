@@ -42,6 +42,7 @@ import {
   inferQuestionStage,
   type QuestionStage,
 } from '../src/lib/interview/knowledge-types';
+import { formatTextForSpeech, splitTextIntoSpeechChunks } from '../src/lib/interview/speech-pronunciation';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Mock AI Provider
@@ -111,7 +112,7 @@ class MockProvider implements AIProvider {
     }
 
     // 2. Resume-tailored plan generator
-    if (sys.includes('Generate realistic resume-specific questions')) {
+    if (sys.includes('Generate realistic questions grounded in the candidate resume and job description')) {
       return { content: JSON.stringify({ questions: this.resumeQuestions }) };
     }
 
@@ -119,7 +120,7 @@ class MockProvider implements AIProvider {
     if (!options.jsonMode) {
       return {
         content:
-          "Hello! Welcome to Veyrivo AI. I'm Sarah Jenkins, your AI interviewer for today. We'll go through an introduction, technical questions, a coding test, system design, and a short conclusion. How are you doing today?",
+          "Hello! Welcome to Veyrivo AI. I'm ZenNat, your AI interviewer for today. We'll go through an introduction, technical questions, a coding test, system design, and a short conclusion. How are you doing today?",
       };
     }
 
@@ -152,7 +153,7 @@ class MockProvider implements AIProvider {
   }
 
   interviewerPrompts(): string[] {
-    return this.systemLog.filter((s) => s.includes('You are Sarah Jenkins') && s.includes('YOUR TASK THIS TURN'));
+    return this.systemLog.filter((s) => s.includes('You are ZenNat') && s.includes('YOUR TASK THIS TURN'));
   }
 }
 
@@ -200,7 +201,7 @@ async function begin(provider: MockProvider, config: InterviewConfig): Promise<I
   const { updatedState } = await processConversation(
     provider,
     greeting.updatedState,
-    "Hi Sarah, I'm doing well and ready to begin."
+    "Hi ZenNat, I'm doing well and ready to begin."
   );
   assert.equal(updatedState.phase, 'introduction', 'greeting reply must not skip the introduction');
   assert.equal(updatedState.questionAsked, true, 'introduction question must have been asked');
@@ -652,7 +653,7 @@ async function runFlowTests() {
     let res: { aiResponse: string; updatedState: InterviewState; evaluation?: AnswerEvaluation } = await processConversation(
       provider,
       greeting.updatedState,
-      "Hi Sarah, I'm doing well and ready to begin."
+      "Hi ZenNat, I'm doing well and ready to begin."
     );
     let state: InterviewState = res.updatedState;
     assert.equal(state.phase, 'introduction', 'engine must ignore illegal nextPhase from the model');
@@ -747,7 +748,7 @@ async function runFlowTests() {
     assert.ok(evalUsers.some((u) => u.includes('Interview Stage: System Design')), 'design answer must be evaluated as system design');
 
     // Final candidate message -> warm goodbye and done.
-    const finalTurn = await processConversation(provider, state, 'Thanks Sarah, I have no final questions.');
+    const finalTurn = await processConversation(provider, state, 'Thanks ZenNat, I have no final questions.');
     state = finalTurn.updatedState;
     assert.equal(state.phase, 'done');
     assert.equal(state.currentQuestionIndex, plan.length);
@@ -784,6 +785,8 @@ async function runFlowTests() {
       programmingLanguage: 'python',
       resumeText:
         'Priya Sharma\nSenior Backend Engineer\nSkills: Python, FastAPI, PostgreSQL, AWS, Docker, Redis.\nExperience: Built order APIs at Acme Corp handling 2M requests/day and reduced p95 latency by 40%.',
+      jobDescription:
+        'Senior Backend Engineer at Acme Corp. Requirements: Python, FastAPI, PostgreSQL, Redis, AWS, Docker. Design high-throughput order APIs and event-driven pipelines.',
     });
 
     // generateResumeQuestionPlan should accept the AI's questions and enforce the stage order/counts.
@@ -801,13 +804,22 @@ async function runFlowTests() {
     assert.ok(planPrompt.includes('STRICT 5-STAGE PLAN'));
     assert.ok(planPrompt.includes('"stage": "introduction" | "technical" | "coding" | "system_design"'));
     assert.ok(planPrompt.includes('exactly 2 coding question(s)'));
+    assert.ok(planPrompt.includes('AND the target job description'), 'plan prompt must combine resume + JD');
+    assert.ok(planPrompt.includes('TARGET ROLE / JOB DESCRIPTION'), 'plan prompt must include JD block');
+    assert.ok(planPrompt.includes('Senior Backend Engineer at Acme Corp'), 'plan prompt must include pasted JD text');
+    assert.ok(planPrompt.includes('gap-probing question'), 'plan prompt must handle JD requirements missing from resume');
 
     // Drive the resume plan end-to-end.
     const state0 = createInterviewState(config);
     state0.questionPlan = generated;
     state0.currentQuestion = generated[0].prompt;
     const greeting = await generateGreeting(provider, state0);
-    let state = (await processConversation(provider, greeting.updatedState, "Hi Sarah, I'm doing well and ready to begin.")).updatedState;
+    assert.ok(greeting.greeting.includes('ZenNat'), 'greeting must introduce ZenNat');
+    const greetingPrompt = provider.userLog.find((u) => u.includes('opening a') && u.includes('interview')) || '';
+    assert.ok(greetingPrompt.includes('ZenNat'));
+    assert.ok(greetingPrompt.includes('both their resume and the job description'));
+    assert.ok(greetingPrompt.includes('Senior Backend Engineer at Acme Corp'));
+    let state = (await processConversation(provider, greeting.updatedState, "Hi ZenNat, I'm doing well and ready to begin.")).updatedState;
     assert.equal(state.phase, 'introduction');
     state = (await processConversation(provider, state, "I'm Priya, a senior backend engineer with six years of Python and FastAPI experience.")).updatedState;
     assert.equal(state.phase, 'technical');
@@ -833,6 +845,79 @@ async function runFlowTests() {
     ]);
     assert.equal(state.currentQuestionIndex, generated.length);
     assert.equal(state.questionsAsked.length, 7);
+  });
+
+  await test('interview prompts combine resume + job description grounding with ZenNat identity', async () => {
+    const provider = new MockProvider();
+    const config = baseConfig({
+      topic: 'Resume-Based',
+      mode: 'resume',
+      durationMinutes: 30,
+      programmingLanguage: 'python',
+      resumeText:
+        'Priya Sharma\nSkills: Python, FastAPI, PostgreSQL.\nBuilt an order API at Acme Corp reducing p95 latency by 40%.',
+      jobDescription:
+        'Senior Backend Engineer at Globex. Must design high-throughput payment APIs with FastAPI, PostgreSQL and Redis.',
+    });
+    const state = createInterviewState(config);
+    const greeting = await generateGreeting(provider, state);
+    assert.ok(greeting.greeting.includes('ZenNat'));
+    assert.ok(!/Sarah|Jenkins/i.test(greeting.greeting), 'legacy interviewer name must not appear');
+
+    const greetingPrompt = provider.userLog.find((u) => u.includes('opening a') && u.includes('interview')) || '';
+    assert.ok(greetingPrompt.includes('both their resume and the job description'));
+    assert.ok(greetingPrompt.includes('Globex'));
+
+    const res = await processConversation(provider, greeting.updatedState, "Hi ZenNat, I'm doing well and ready to begin.");
+    const prompts = provider.interviewerPrompts();
+    assert.ok(prompts.length > 0, 'interviewer system prompt should be captured');
+    const system = prompts[prompts.length - 1];
+    assert.ok(system.includes('You are ZenNat'));
+    assert.ok(system.includes('CANDIDATE RESUME'));
+    assert.ok(system.includes('TARGET ROLE / JOB DESCRIPTION'));
+    assert.ok(system.includes('Globex'), 'JD content must reach the interviewer prompt');
+    assert.ok(system.includes('payment APIs'), 'JD responsibilities must reach the interviewer prompt');
+    assert.ok(system.includes('FastAPI'));
+    assert.ok(system.includes('RESUME & JOB-DESCRIPTION GROUNDING INSTRUCTIONS'));
+    assert.ok(!/Sarah Jenkins/i.test(system), 'legacy interviewer name must not appear');
+    assert.equal(res.updatedState.phase, 'introduction');
+  });
+
+  await test('greeting fallback uses ZenNat and mentions resume + job description', async () => {
+    const provider = new MockProvider();
+    provider.complete = async () => {
+      throw new Error('provider offline');
+    };
+    const config = baseConfig({
+      topic: 'Resume-Based',
+      mode: 'resume',
+      durationMinutes: 30,
+      resumeText:
+        'Priya Sharma\nSkills: Python, FastAPI, PostgreSQL.\nBuilt order APIs at Acme Corp handling 2M requests/day.',
+      jobDescription:
+        'Senior Backend Engineer at Globex. Requirements: Python, FastAPI, PostgreSQL, Redis, AWS.',
+    });
+    const { greeting } = await generateGreeting(provider, createInterviewState(config));
+    assert.ok(greeting.includes('ZenNat'), 'fallback greeting must introduce ZenNat');
+    assert.ok(/resume and the job description/i.test(greeting), 'fallback greeting must mention both inputs');
+    assert.ok(!/Sarah|Jenkins/i.test(greeting));
+  });
+
+  await test('speech pronunciation normalizes ZenNat and technical terms into speakable chunks', () => {
+    const spoken = formatTextForSpeech(
+      'Hi, I am ZenNat. I use FastAPI, PostgreSQL, and O(n log n) algorithms.'
+    );
+    assert.ok(spoken.includes('Zen Nat'), spoken);
+    assert.ok(spoken.includes('Fast A P I'), spoken);
+    assert.ok(spoken.includes('Postgres Q L'), spoken);
+    assert.ok(spoken.includes('O of n log n'), spoken);
+    assert.ok(!/Sarah|Jenkins/i.test(spoken), 'legacy name must not appear in spoken text');
+    const chunks = splitTextIntoSpeechChunks(
+      'First sentence is here. Second sentence is a bit longer. Third one closes it.',
+      30
+    );
+    assert.ok(chunks.length >= 2);
+    assert.ok(chunks.every((chunk) => chunk.length <= 40));
   });
 
   await test('low time jumps to the conclusion; time up goes straight to done', async () => {
@@ -1145,7 +1230,7 @@ async function runFlowTests() {
       return originalComplete(options);
     };
     const greeting = await generateGreeting(provider, createInterviewState(baseConfig()));
-    const res = await processConversation(provider, greeting.updatedState, "Hi Sarah, I'm doing well and ready to begin.");
+    const res = await processConversation(provider, greeting.updatedState, "Hi ZenNat, I'm doing well and ready to begin.");
     assert.equal(res.updatedState.phase, 'introduction');
     assert.ok(res.aiResponse.length > 0, 'fallback response must be spoken');
   });
