@@ -7,7 +7,9 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:interview": "tsc scripts/test-interview-flow.ts --outDir .test-build --module commonjs --moduleResolution node --target ES2020 --esModuleInterop --skipLibCheck --strict && node .test-build/scripts/test-interview-flow.js"
+    "backend": "python -m uvicorn app.main:app --app-dir backend --host 127.0.0.1 --port 8000",
+    "test:interview": "tsc scripts/test-interview-flow.ts --outDir .test-build --module commonjs --moduleResolution node --target ES2020 --esModuleInterop --skipLibCheck --strict && node .test-build/scripts/test-interview-flow.js",
+    "test:backend": "python -m unittest discover -s backend/tests -v"
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
