@@ -314,3 +314,76 @@
     animation: none !important;
   }
 }
+
+/* ── Photorealistic human interviewer avatar ── */
+@keyframes avatar-photo-breathe {
+  0%,
+  100% {
+    transform: scale(1.02);
+  }
+  50% {
+    transform: scale(1.045);
+  }
+}
+
+@keyframes avatar-photo-talk {
+  0%,
+  100% {
+    transform: scale(1.03) translateY(0);
+  }
+  50% {
+    transform: scale(1.065) translateY(-1px);
+  }
+}
+
+@keyframes avatar-photo-listen {
+  0%,
+  100% {
+    transform: scale(1.03);
+  }
+  50% {
+    transform: scale(1.015);
+  }
+}
+
+.avatar-photo-idle {
+  animation: avatar-photo-breathe 6s ease-in-out infinite;
+}
+
+.avatar-photo-speaking {
+  animation: avatar-photo-talk 1.6s ease-in-out infinite;
+  will-change: transform;
+}
+
+.avatar-photo-listening {
+  animation: avatar-photo-listen 2.6s ease-in-out infinite;
+}
+
+.avatar-photo-thinking {
+  filter: saturate(0.85) brightness(0.92);
+  transition: filter 300ms ease;
+}
+
+@keyframes human-eq {
+  0%,
+  100% {
+    transform: scaleY(0.35);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.human-eq-bar {
+  transform-origin: bottom;
+  animation: human-eq 0.7s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avatar-photo-idle,
+  .avatar-photo-speaking,
+  .avatar-photo-listening,
+  .human-eq-bar {
+    animation: none !important;
+  }
+}
