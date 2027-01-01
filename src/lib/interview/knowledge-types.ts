@@ -184,7 +184,7 @@ export interface KnowledgeTechnicalQuestion {
 export interface KnowledgeCodingQuestion {
   id: string;
   title: string;
-  /** One-line conversational prompt for Sarah. */
+  /** One-line conversational prompt for ZenNat. */
   prompt: string;
   /** Full problem statement shown to the candidate. */
   displayText: string;
