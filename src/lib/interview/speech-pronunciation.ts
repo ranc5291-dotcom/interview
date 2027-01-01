@@ -2,15 +2,15 @@
 // pronounces them naturally and clearly instead of mangling spelling.
 
 const PHONETIC_REPLACEMENTS: [RegExp, string][] = [
-  // Brand & common tech names
-  [/\bVeyrivo\b/gi, 'Veh-ree-voh'],
+  // Brand & common tech names (longer names before generic acronyms)
+  [/\bVeyrivo\b/gi, 'Vay-ree-voh'],
   [/\bPostgreSQL\b/gi, 'Postgres Q L'],
   [/\bPostgres\b/gi, 'Postgres'],
   [/\bMySQL\b/gi, 'My sequel'],
   [/\bSQLite\b/gi, 'sequel lite'],
   [/\bNoSQL\b/gi, 'no sequel'],
   [/\bGraphQL\b/gi, 'Graph Q L'],
-  [/\bSQL\b/g, 'S Q L'],
+  [/\bSQL\b/gi, 'S Q L'],
   [/\bgRPC\b/g, 'G R P C'],
   [/\bNode\.js\b/gi, 'Node J S'],
   [/\bNext\.js\b/gi, 'Next J S'],
@@ -18,36 +18,45 @@ const PHONETIC_REPLACEMENTS: [RegExp, string][] = [
   [/\bVue\.js\b/gi, 'View J S'],
   [/\bExpress\.js\b/gi, 'Express J S'],
   [/\bFastAPI\b/gi, 'Fast A P I'],
-  [/\bPyTorch\b/gi, 'Pie Torch'],
-  [/\bKubernetes\b/gi, 'Coo-ber-net-ees'],
+  [/\bPyTorch\b/gi, 'Pie-torch'],
+  [/\bKubernetes\b/gi, 'Koo-ber-net-eez'],
   [/\bk8s\b/gi, 'Kubernetes'],
   [/\bNginx\b/gi, 'Engine X'],
   [/\bRedis\b/gi, 'Red-iss'],
-  [/\bKafka\b/gi, 'Kaff-ka'],
-  [/\bLinux\b/gi, 'Linn-ucks'],
-  [/\bJSON\b/g, 'jay-sawn'],
-  [/\bYAML\b/g, 'yammel'],
+  [/\bKafka\b/gi, 'Kahf-kah'],
+  [/\bLinux\b/gi, 'Lih-nuks'],
+  [/\bJSON\b/g, 'jay-son'],
+  [/\bYAML\b/g, 'yam-ul'],
+  [/\bOAuth\s*2(?:\.0)?\b/gi, 'Oh-auth two'],
+  [/\bOAuth\b/gi, 'Oh-auth'],
+  [/\bDevOps\b/gi, 'Dev-ops'],
+  [/\bMLOps\b/gi, 'M L-ops'],
   [/\bUUIDs\b/g, 'U U I Ds'],
   [/\bUUID\b/g, 'U U I D'],
-  [/\bCI\/CD\b/g, 'C I, C D'],
-  [/\bUI\/UX\b/g, 'U I, U X'],
-  [/\bI\/O\b/g, 'I O'],
+  [/\bCI\/CD\b/gi, 'C I, C D'],
+  [/\bUI\/UX\b/gi, 'U I, U X'],
+  [/\bI\/O\b/gi, 'I O'],
   [/\bC\+\+/g, 'C plus plus'],
   [/\bC#/g, 'C sharp'],
   [/\b\.NET\b/gi, 'dot net'],
-  [/\buseEffect\b/g, 'use Effect'],
-  [/\buseState\b/g, 'use State'],
-  [/\buseMemo\b/g, 'use Memo'],
-  [/\buseCallback\b/g, 'use Callback'],
-  [/\buseDebounce\b/g, 'use Debounce'],
+  [/\buseEffect\b/g, 'use effect'],
+  [/\buseState\b/g, 'use state'],
+  [/\buseMemo\b/g, 'use memo'],
+  [/\buseCallback\b/g, 'use callback'],
+  [/\buseDebounce\b/g, 'use debounce'],
   [/\bAsyncIO\b/gi, 'async I O'],
   [/\blibuv\b/gi, 'lib U V'],
-  [/\bBase62\b/gi, 'Base sixty two'],
+  [/\bBase62\b/gi, 'Base sixty-two'],
   [/\bmalloc\b/g, 'mal-ock'],
   [/\bDENSE_RANK\b/g, 'dense rank'],
   [/\bROW_NUMBER\b/g, 'row number'],
   [/\bGROUP BY\b/g, 'group by'],
   [/\bSTAR method\b/gi, 'star method'],
+
+  // Numbers with units that TTS otherwise reads as letters ("10k" -> "10 kay")
+  [/\b(\d+(?:\.\d+)?)\s*ms\b/gi, '$1 milliseconds'],
+  [/\b(\d+(?:\.\d+)?)k\b/g, '$1 thousand'],
+  [/\b(\d+(?:\.\d+)?)M\b/g, '$1 million'],
 
   // Big-O complexity notation
   [/\bO\(\s*n\s*\^\s*2\s*\)/gi, 'O of n squared'],
@@ -69,6 +78,8 @@ const PHONETIC_REPLACEMENTS: [RegExp, string][] = [
   [/\bURL\b/g, 'U R L'],
   [/\bURI\b/g, 'U R I'],
   [/\bHTTPS\b/g, 'H T T P S'],
+  [/\bHTTP\/2\b/g, 'H T T P 2'],
+  [/\bHTTP\/3\b/g, 'H T T P 3'],
   [/\bHTTP\b/g, 'H T T P'],
   [/\bHTML\b/g, 'H T M L'],
   [/\bCSS\b/g, 'C S S'],
@@ -100,15 +111,26 @@ const PHONETIC_REPLACEMENTS: [RegExp, string][] = [
   [/\bGIL\b/g, 'G I L'],
   [/\bLLMs\b/g, 'L L M s'],
   [/\bLLM\b/g, 'L L M'],
+  [/\bGPT\b/g, 'G P T'],
   [/\bNLP\b/g, 'N L P'],
+  [/\bBERT\b/g, 'Bert'],
+  [/\bCNN\b/g, 'C N N'],
+  [/\bRNN\b/g, 'R N N'],
   [/\bBFS\b/g, 'B F S'],
   [/\bDFS\b/g, 'D F S'],
   [/\bAI\b/g, 'A I'],
   [/\bML\b/g, 'M L'],
+  [/\bRAG\b/g, 'rag'],
   [/\bDBs\b/g, 'databases'],
   [/\bDB\b/g, 'database'],
   [/\bUI\b/g, 'U I'],
   [/\bUX\b/g, 'U X'],
+  [/\bSSO\b/g, 'S S O'],
+  [/\bSAML\b/g, 'sammel'],
+  [/\bRBAC\b/g, 'R B A C'],
+  [/\bABAC\b/g, 'A B A C'],
+  [/\bETL\b/g, 'E T L'],
+  [/\bELT\b/g, 'E L T'],
   [/\bFIFO\b/g, 'fie-foh'],
   [/\bLIFO\b/g, 'lie-foh'],
   [/\bACID\b/g, 'acid'],
@@ -134,13 +156,18 @@ export function formatTextForSpeech(text: string): string {
     .replace(/\*\*([^*]+)\*\*/g, '$1')
     .replace(/\*([^*]+)\*/g, '$1')
     .replace(/^#{1,6}\s+/gm, '')
+    .replace(/^\s*[-*•]\s+/gm, '')
     .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
     .replace(/https?:\/\/\S+/g, 'the link in chat')
     .replace(/\be\.g\.\s*/gi, 'for example, ')
     .replace(/\bi\.e\.\s*/gi, 'that is, ')
+    .replace(/\betc\./gi, 'et cetera')
+    .replace(/\bapprox\.\s*/gi, 'approximately ')
     .replace(/\bvs\.\s*/gi, 'versus ')
+    .replace(/=>/g, ' arrow ')
     .replace(/->|→/g, ' leads to ')
-    .replace(/—/g, ', ');
+    .replace(/[—–]/g, ', ')
+    .replace(/\s&\s/g, ' and ');
 
   // 2. Apply technical pronunciation rules
   for (const [pattern, replacement] of PHONETIC_REPLACEMENTS) {
@@ -149,6 +176,9 @@ export function formatTextForSpeech(text: string): string {
 
   return spoken
     .replace(/[_]/g, ' ')
+    .replace(/[^\S\n]+/g, ' ')
+    .replace(/\n{2,}/g, '\n')
+    .replace(/[ \t]+([,.!?;:])/g, '$1')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -172,21 +202,45 @@ export function splitTextIntoSpeechChunks(text: string, maxChunkLength = 220): s
   return chunks;
 }
 
+/**
+ * Ranks installed browser voices so the most natural, accurate English voice
+ * wins. Neural/online voices (Edge "Aria/Jenny Online (Natural)", Chrome
+ * "Google US English", macOS "Samantha") are strongly preferred over older
+ * robotic SAPI desktop voices.
+ */
 export function pickBestEnglishVoice(voices: SpeechSynthesisVoice[]): SpeechSynthesisVoice | undefined {
   if (!voices.length) return undefined;
 
-  const priorityMatchers: ((v: SpeechSynthesisVoice) => boolean)[] = [
-    (v) => v.lang === 'en-US' && /Natural|Neural|Aria|Jenny|Guy/i.test(v.name),
-    (v) => v.lang.startsWith('en') && /Google US English|Google UK English Female|Samantha|Karen|Daniel/i.test(v.name),
-    (v) => v.lang.startsWith('en') && /Natural|Neural|Online|Enhanced|Premium/i.test(v.name),
-    (v) => v.lang === 'en-US',
-    (v) => v.lang.startsWith('en'),
-  ];
+  let best: SpeechSynthesisVoice | undefined;
+  let bestScore = -Infinity;
 
-  for (const match of priorityMatchers) {
-    const found = voices.find(match);
-    if (found) return found;
+  for (const v of voices) {
+    const name = v.name || '';
+    let score = 0;
+
+    if (/^en-US/i.test(v.lang)) score += 24;
+    else if (/^en[-_]/i.test(v.lang)) score += 14;
+    else continue;
+
+    if (/Natural|Neural/i.test(name)) score += 45;
+    if (/Online/i.test(name)) score += 12;
+    if (/Premium|Enhanced/i.test(name)) score += 10;
+    if (
+      /Aria|Jenny|Ava|Emma|Michelle|Sonia|Libby|Natasha|Neerja|Samantha|Allison|Susan|Zoe|Karen|Moira|Tessa|Fiona|Serena|Google US English|Google UK English Female/i.test(
+        name
+      )
+    ) {
+      score += 32;
+    }
+    if (/Google US English/i.test(name)) score += 15;
+    if (/Desktop|SAPI|eSpeak|Zira|David|Mark|Hazel/i.test(name)) score -= 20;
+    if (v.localService) score -= 2;
+
+    if (score > bestScore) {
+      bestScore = score;
+      best = v;
+    }
   }
 
-  return voices[0];
+  return best ?? voices.find((v) => /^en/i.test(v.lang)) ?? voices[0];
 }
