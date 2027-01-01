@@ -8,7 +8,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
 import { useSearchParams, useRouter } from "next/navigation";
-import { ArrowLeft, ArrowRight, Clock, Gauge, Layers, Code2, User, FileText, Loader2, CheckCircle2, X } from "lucide-react";
+import { ArrowLeft, ArrowRight, Clock, Gauge, Layers, Code2, User, FileText, Loader2, CheckCircle2, X, Briefcase } from "lucide-react";
 import Link from "next/link";
 import type { QuestionSection } from "@/lib/interview/question-bank";
 import { detectLanguagesFromResume, detectPrimaryLanguageFromResume, type StructuredResume } from "@/lib/interview/resume-types";
@@ -53,6 +53,7 @@ function ConfigureForm() {
   const [showRawResumeText, setShowRawResumeText] = useState(false);
   const [isParsingResume, setIsParsingResume] = useState(false);
   const [resumeError, setResumeError] = useState<string | null>(null);
+  const [jobDescription, setJobDescription] = useState("");
   const [formError, setFormError] = useState<string | null>(null);
 
   const sectionOptions: { id: QuestionSection; label: string }[] = [
@@ -152,6 +153,12 @@ function ConfigureForm() {
       return;
     }
 
+    const trimmedJobDescription = jobDescription.trim();
+    if (isResumeMode && trimmedJobDescription.length < 40) {
+      setFormError("Please paste the job description (at least 40 characters) so ZenNat can ground the interview in both your resume and the role.");
+      return;
+    }
+
     setFormError(null);
     setIsStarting(true);
 
@@ -171,6 +178,7 @@ function ConfigureForm() {
       resumeText: resumeText.trim() || undefined,
       resumeFileName: resumeFileName || undefined,
       structuredResume: structuredResume || undefined,
+      jobDescription: trimmedJobDescription || undefined,
     };
 
     // Generate a unique session ID
@@ -189,7 +197,7 @@ function ConfigureForm() {
     "tech_dsa": "Technical questions + coding round",
     hr: "Behavioral & situational questions",
     behavioral: "Experience-based STAR method questions",
-    resume: "Questions based on your resume",
+    resume: "Questions grounded in your resume + job description",
     system_design: "Architecture & scalability scenarios",
     sql: "SQL writing & database design",
     mixed: "System design + SQL + coding mix",
@@ -216,7 +224,7 @@ function ConfigureForm() {
             </h1>
             <p className="text-muted-foreground mt-1">
               {isResumeMode
-                ? "Upload your resume and choose your interview timeline. Questions covering your projects, technical skills, and coding will be tailored automatically."
+                ? "Upload your resume, paste the job description, and choose your interview timeline. ZenNat will ground every stage in both your resume and the target role."
                 : "Set up your practice session to match your real interview."}
             </p>
           </div>
@@ -627,6 +635,56 @@ function ConfigureForm() {
               </div>
             </CardContent>
           </Card>
+
+          {/* Job Description */}
+          <Card className={isResumeMode ? "border-primary/50 ring-1 ring-primary/20" : ""}>
+            <CardHeader className="pb-3">
+              <CardTitle className="text-base flex items-center gap-2">
+                <Briefcase className="h-4 w-4 text-primary" />
+                Job Description{" "}
+                <span className="text-xs font-normal text-muted-foreground">
+                  {isResumeMode ? "(Required for Resume-Based mode)" : "(Optional)"}
+                </span>
+              </CardTitle>
+              <CardDescription>
+                Paste the job description — responsibilities, required skills, tools, and seniority. ZenNat will connect technical, coding, and system-design questions to both your resume and this role.
+              </CardDescription>
+            </CardHeader>
+            <CardContent className="space-y-2">
+              <Label htmlFor="job-description" className="text-xs text-muted-foreground">
+                Job description text
+              </Label>
+              <textarea
+                id="job-description"
+                value={jobDescription}
+                onChange={(e) => {
+                  setJobDescription(e.target.value);
+                  setFormError(null);
+                }}
+                placeholder="Paste the full job description here, e.g. role title, responsibilities, required skills, preferred qualifications..."
+                className="w-full min-h-[140px] rounded-md border bg-background px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-ring resize-y"
+              />
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-foreground">
+                <span className="flex items-center gap-1">
+                  {jobDescription.trim().length >= 40 ? (
+                    <>
+                      <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
+                      <span>ZenNat will ground questions in this role alongside your resume.</span>
+                    </>
+                  ) : (
+                    <span>
+                      {isResumeMode
+                        ? "Include responsibilities and required skills (at least 40 characters)."
+                        : "Optional — add a role to tailor questions to it."}
+                    </span>
+                  )}
+                </span>
+                <Badge variant="outline" className="text-[10px] px-1.5 py-0 font-normal">
+                  {jobDescription.trim().length.toLocaleString()} chars
+                </Badge>
+              </div>
+            </CardContent>
+          </Card>
         </div>
 
         {/* Right Sidebar — Summary + Start */}
@@ -685,10 +743,20 @@ function ConfigureForm() {
                     {resumeText ? (resumeFileName || "Text added") : "Not attached"}
                   </span>
                 </div>
+                <div className="flex justify-between text-xs text-muted-foreground px-1">
+                  <span>Job Description</span>
+                  <span className={jobDescription.trim().length >= 40 ? "text-emerald-600 dark:text-emerald-400 font-medium" : ""}>
+                    {jobDescription.trim().length >= 40
+                      ? `${jobDescription.trim().length.toLocaleString()} chars`
+                      : isResumeMode
+                        ? "Required"
+                        : "Not added"}
+                  </span>
+                </div>
                 <Button
                   className="w-full rounded-full h-12 text-base font-semibold"
                   onClick={handleStartInterview}
-                  disabled={(isResumeMode ? !resumeText.trim() : !topic.trim()) || isStarting || isParsingResume}
+                  disabled={(isResumeMode ? (!resumeText.trim() || jobDescription.trim().length < 40) : !topic.trim()) || isStarting || isParsingResume}
                 >
                   {isStarting ? "Preparing..." : isParsingResume ? "Parsing Resume..." : "Start Interview"}
                   {!isStarting && !isParsingResume && <ArrowRight className="ml-2 h-4 w-4" />}
