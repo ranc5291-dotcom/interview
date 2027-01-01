@@ -1,8 +1,23 @@
 "use client";
 
-import Image from "next/image";
+import NextImage from "next/image";
 import { useEffect, useRef, useState } from "react";
 import { Loader2, Volume2, Mic, Sparkles, CheckCircle2 } from "lucide-react";
+import { avatarSpeech } from "@/lib/avatar/speech-controller";
+import {
+  AVATAR_IMAGE_SIZE,
+  AVATAR_MOUTH_SPRITES,
+  AVATAR_POSE_ASSETS,
+  AVATAR_STATIC_IMAGES,
+  MOUTH_SPRITE_HEIGHT,
+  MOUTH_SPRITE_REFERENCE_WIDTH,
+  MOUTH_SPRITE_WIDTH,
+} from "@/lib/avatar/avatar-assets";
+import {
+  VISEME_IDS,
+  type AvatarPoseId,
+  type VisemeId,
+} from "@/lib/avatar/visemes";
 
 export type AvatarState = "idle" | "thinking" | "speaking" | "listening";
 
@@ -14,13 +29,11 @@ type Props = {
   onMaximize?: () => void;
 };
 
-const SPEAKING_VIDEO = "/interviewer-zennat-speaking.mp4";
-const POSTER_IMAGE = "/interviewer-zennat-poster.jpg";
-
+const POSTER_IMAGE = AVATAR_STATIC_IMAGES.idle;
 const STATE_IMAGES: Record<Exclude<AvatarState, "speaking">, string> = {
-  idle: POSTER_IMAGE,
-  listening: "/interviewer-zennat-listening.jpg",
-  thinking: "/interviewer-zennat-thinking.jpg",
+  idle: AVATAR_STATIC_IMAGES.idle,
+  listening: AVATAR_STATIC_IMAGES.listening,
+  thinking: AVATAR_STATIC_IMAGES.thinking,
 };
 
 const STATUS_META: Record<
@@ -29,7 +42,7 @@ const STATUS_META: Record<
 > = {
   speaking: {
     label: "Speaking",
-    subtitle: "ZenNat is speaking with natural hand gestures",
+    subtitle: "Lip-synced voice with natural hand gestures",
     frame: "border-blue-500 shadow-blue-500/25 ring-4 ring-blue-500/20",
     motion: "avatar-hr-speaking",
   },
@@ -55,14 +68,167 @@ const STATUS_META: Record<
 
 const EQ_BARS = [12, 20, 9, 17, 8];
 
+// ---------------------------------------------------------------------------
+// Shared asset cache (the room can render the same avatar in several places)
+// ---------------------------------------------------------------------------
+
+interface AvatarAssetCache {
+  poses: Partial<Record<AvatarPoseId, HTMLImageElement>>;
+  mouths: Partial<Record<VisemeId, HTMLImageElement>>;
+  statics: Partial<Record<keyof typeof AVATAR_STATIC_IMAGES, HTMLImageElement>>;
+  skin: Partial<Record<AvatarPoseId, string>>;
+}
+
+let avatarAssetCache: AvatarAssetCache | null = null;
+let avatarAssetPromise: Promise<AvatarAssetCache> | null = null;
+
+function loadBrowserImage(src: string): Promise<HTMLImageElement> {
+  return new Promise((resolve, reject) => {
+    const img = new Image();
+    img.decoding = "async";
+    img.onload = () => resolve(img);
+    img.onerror = () => reject(new Error(`Failed to load avatar asset: ${src}`));
+    img.src = src;
+  });
+}
+
+function sampleSkinTone(img: HTMLImageElement, x: number, y: number): string {
+  try {
+    const canvas = document.createElement("canvas");
+    canvas.width = AVATAR_IMAGE_SIZE;
+    canvas.height = AVATAR_IMAGE_SIZE;
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    if (!ctx) return "rgb(203, 167, 151)";
+    ctx.drawImage(img, 0, 0, AVATAR_IMAGE_SIZE, AVATAR_IMAGE_SIZE);
+    const px = Math.max(0, Math.min(AVATAR_IMAGE_SIZE - 1, Math.round(x)));
+    const py = Math.max(0, Math.min(AVATAR_IMAGE_SIZE - 1, Math.round(y)));
+    const [r, g, b] = ctx.getImageData(px, py, 1, 1).data;
+    return `rgb(${r}, ${g}, ${b})`;
+  } catch {
+    return "rgb(203, 167, 151)";
+  }
+}
+
+function loadAvatarAssets(): Promise<AvatarAssetCache> {
+  if (avatarAssetCache) return Promise.resolve(avatarAssetCache);
+  if (avatarAssetPromise) return avatarAssetPromise;
+
+  avatarAssetPromise = (async () => {
+    const cache: AvatarAssetCache = { poses: {}, mouths: {}, statics: {}, skin: {} };
+    const poseEntries = Object.values(AVATAR_POSE_ASSETS);
+    const results = await Promise.allSettled([
+      ...poseEntries.map((p) => loadBrowserImage(p.src)),
+      ...VISEME_IDS.map((v) => loadBrowserImage(AVATAR_MOUTH_SPRITES[v])),
+      ...(Object.keys(AVATAR_STATIC_IMAGES) as (keyof typeof AVATAR_STATIC_IMAGES)[]).map(
+        (k) => loadBrowserImage(AVATAR_STATIC_IMAGES[k])
+      ),
+    ]);
+
+    let cursor = 0;
+    for (const pose of poseEntries) {
+      const result = results[cursor++];
+      if (result.status === "fulfilled") {
+        cache.poses[pose.id] = result.value;
+        // Sample the eyelid/upper-cheek skin so blinking blends with the face.
+        cache.skin[pose.id] = sampleSkinTone(
+          result.value,
+          pose.eyes[0].x - 4,
+          pose.eyes[0].y + 16
+        );
+      }
+    }
+    for (const viseme of VISEME_IDS) {
+      const result = results[cursor++];
+      if (result.status === "fulfilled") cache.mouths[viseme] = result.value;
+    }
+    for (const key of Object.keys(AVATAR_STATIC_IMAGES) as (keyof typeof AVATAR_STATIC_IMAGES)[]) {
+      const result = results[cursor++];
+      if (result.status === "fulfilled") cache.statics[key] = result.value;
+    }
+
+    avatarAssetCache = cache;
+    return cache;
+  })().catch((error) => {
+    avatarAssetPromise = null;
+    throw error;
+  });
+
+  return avatarAssetPromise;
+}
+
+function drawMouth(
+  ctx: CanvasRenderingContext2D,
+  anchor: { cx: number; cy: number; width: number },
+  current: VisemeId,
+  previous: VisemeId,
+  blend: number,
+  mouthScale: number,
+  cache: AvatarAssetCache
+) {
+  const currentImg = cache.mouths[current] || cache.mouths.rest;
+  const previousImg = cache.mouths[previous] || cache.mouths.rest;
+  if (!currentImg && !previousImg) return;
+
+  const drawW = anchor.width * (MOUTH_SPRITE_WIDTH / MOUTH_SPRITE_REFERENCE_WIDTH);
+  const drawH = drawW * (MOUTH_SPRITE_HEIGHT / MOUTH_SPRITE_WIDTH);
+
+  const paint = (img: HTMLImageElement | undefined, opacity: number, scaleY: number) => {
+    if (!img || opacity <= 0.004) return;
+    ctx.save();
+    ctx.translate(anchor.cx, anchor.cy);
+    ctx.scale(1, scaleY);
+    const baseAlpha = ctx.globalAlpha;
+    ctx.globalAlpha = baseAlpha * Math.min(1, Math.max(0, opacity));
+    ctx.drawImage(img, -drawW / 2, -drawH / 2, drawW, drawH);
+    ctx.restore();
+  };
+
+  if (previous !== current && blend < 0.999) {
+    paint(previousImg, 1 - blend, mouthScale);
+  }
+  paint(currentImg, blend, mouthScale);
+}
+
+function drawBlink(
+  ctx: CanvasRenderingContext2D,
+  eyes: [{ x: number; y: number }, { x: number; y: number }],
+  amount: number,
+  skin: string
+) {
+  if (amount <= 0.01) return;
+  const baseAlpha = ctx.globalAlpha;
+  ctx.save();
+  for (const eye of eyes) {
+    // Eyelid covers the open eye.
+    ctx.globalAlpha = baseAlpha * 0.96 * amount;
+    ctx.fillStyle = skin;
+    ctx.beginPath();
+    ctx.ellipse(eye.x, eye.y, 20, 9 * amount + 1.5, 0, 0, Math.PI * 2);
+    ctx.fill();
+    // Closed lash line.
+    if (amount > 0.45) {
+      ctx.globalAlpha = baseAlpha * Math.min(1, (amount - 0.35) * 1.5);
+      ctx.strokeStyle = "rgba(62, 38, 34, 0.82)";
+      ctx.lineWidth = 2;
+      ctx.lineCap = "round";
+      ctx.beginPath();
+      ctx.moveTo(eye.x - 15, eye.y + 1.5);
+      ctx.quadraticCurveTo(eye.x, eye.y - 2.5, eye.x + 15, eye.y + 1.5);
+      ctx.stroke();
+    }
+  }
+  ctx.restore();
+}
+
 /**
- * Photorealistic AI interviewer (ZenNat) with human HR behaviours:
- * - Speaking: looping live-action clip of ZenNat talking with hand gestures.
- * - Listening: attentive pose with gentle nodding.
- * - Thinking: thoughtful pose with a slow head tilt, dimmer and animated dots.
- * - Idle: warm portrait with natural breathing.
- * Respects prefers-reduced-motion and falls back to the still poster if the
- * video cannot load.
+ * ZenNat live avatar.
+ *
+ * Instead of looping one stock video, the avatar is a photo puppet built from
+ * the original footage: clean gesture poses are selected by speech intent
+ * (greeting, explanation, question, key point, wrap-up), and a mouth rig is
+ * driven by the real TTS word timings + decoded audio envelope. Lip movement
+ * therefore follows what is actually being said, pauses when the voice pauses,
+ * and expressive hand gestures vary with the sentence.
  */
 export function InterviewAvatar({
   state,
@@ -75,10 +241,28 @@ export function InterviewAvatar({
   const isListening = state === "listening";
   const isThinking = state === "thinking";
 
-  const videoRef = useRef<HTMLVideoElement | null>(null);
-  const [videoReady, setVideoReady] = useState(false);
-  const [videoFailed, setVideoFailed] = useState(false);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const stateRef = useRef<AvatarState>(state);
+  useEffect(() => {
+    stateRef.current = state;
+  }, [state]);
+  const [assetsReady, setAssetsReady] = useState(false);
   const [reducedMotion, setReducedMotion] = useState(false);
+  const [liveAction, setLiveAction] = useState<string | null>(null);
+
+  const poseDisplayRef = useRef<{
+    current: AvatarPoseId;
+    previous: AvatarPoseId | null;
+    changedAt: number;
+  }>({ current: "settle", previous: null, changedAt: 0 });
+  const beatRef = useRef({ session: -1, beatIndex: -1 });
+  const blinkRef = useRef({ nextAt: 0, startAt: -10000 });
+  const liveActionRef = useRef<string | null>(null);
+  const reducedMotionRef = useRef(false);
+
+  useEffect(() => {
+    reducedMotionRef.current = reducedMotion;
+  }, [reducedMotion]);
 
   useEffect(() => {
     if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
@@ -90,33 +274,234 @@ export function InterviewAvatar({
   }, []);
 
   useEffect(() => {
-    const video = videoRef.current;
-    if (!video) return;
+    let cancelled = false;
+    loadAvatarAssets()
+      .then((cache) => {
+        if (cancelled) return;
+        if (Object.keys(cache.poses).length > 0 && Object.keys(cache.mouths).length > 0) {
+          setAssetsReady(true);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
-    if (state === "speaking" && !reducedMotion && !videoFailed) {
-      try {
-        video.currentTime = 0;
-      } catch {
-        // Metadata may not be loaded yet; the loop starts at 0 anyway.
+  useEffect(() => {
+    if (!assetsReady) return;
+    const canvas = canvasRef.current;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
+
+    let raf = 0;
+    const size = AVATAR_IMAGE_SIZE;
+
+    const draw = (now: number) => {
+      raf = requestAnimationFrame(draw);
+      const cache = avatarAssetCache;
+      if (!cache) return;
+      const currentState = stateRef.current;
+      const reduced = reducedMotionRef.current;
+      const t = now / 1000;
+
+      ctx.clearRect(0, 0, size, size);
+
+      // ---- Non-speaking states: stills with subtle human motion ---------
+      if (currentState !== "speaking") {
+        const still =
+          currentState === "listening"
+            ? cache.statics.listening
+            : currentState === "thinking"
+              ? cache.statics.thinking
+              : cache.statics.idle;
+        if (!still) return;
+
+        let zoom = 1.035;
+        let tx = 0;
+        let ty = 0;
+        let rot = 0;
+        if (!reduced) {
+          if (currentState === "listening") {
+            zoom = 1.03 + 0.008 * Math.sin(t * 1.1);
+            ty = 2.1 * Math.sin(t * 1.85);
+            rot = 0.35 * Math.sin(t * 1.15);
+          } else if (currentState === "thinking") {
+            zoom = 1.036 + 0.006 * Math.sin(t * 0.6);
+            ty = -1 + 1.1 * Math.sin(t * 0.75);
+            rot = -0.85 + 0.35 * Math.sin(t * 0.65);
+            tx = -1.2;
+          } else {
+            zoom = 1.025 + 0.012 * Math.sin(t * 0.55);
+            ty = 1.2 * Math.sin(t * 0.55);
+            rot = 0.12 * Math.sin(t * 0.4);
+          }
+        }
+
+        ctx.save();
+        ctx.translate(320, 340);
+        ctx.scale(zoom, zoom);
+        ctx.rotate((rot * Math.PI) / 180);
+        ctx.translate(-320 + tx, -340 + ty);
+        ctx.drawImage(still, 0, 0, size, size);
+        ctx.restore();
+
+        if (liveActionRef.current !== null) {
+          liveActionRef.current = null;
+          setLiveAction(null);
+        }
+        return;
       }
-      const playPromise = video.play();
-      if (playPromise && typeof playPromise.catch === "function") {
-        playPromise.catch(() => {
-          // Autoplay or decode failure: the still poster remains visible.
-        });
+
+      // ---- Speaking: gesture pose + audio-synced mouth -------------------
+      const frame = avatarSpeech.sample(now);
+      const active = frame.active;
+      const targetPose: AvatarPoseId = active ? frame.pose : "settle";
+      const poseState = poseDisplayRef.current;
+
+      if (active) {
+        const beatChanged =
+          beatRef.current.session !== frame.session ||
+          beatRef.current.beatIndex !== frame.beatIndex;
+        if (beatChanged) {
+          beatRef.current = { session: frame.session, beatIndex: frame.beatIndex };
+          if (poseState.current === targetPose) poseState.changedAt = now;
+        }
       }
-    } else {
-      try {
-        video.pause();
-      } catch {
-        // ignore
+      if (poseState.current !== targetPose) {
+        poseState.previous = poseState.current;
+        poseState.current = targetPose;
+        poseState.changedAt = now;
       }
-    }
-  }, [state, reducedMotion, videoFailed]);
+      const poseSince = now - poseState.changedAt;
+      const crossfade = reduced ? 1 : Math.min(1, poseSince / 260);
+
+      // Head / body motion matched to the gesture.
+      let zoom = 1.04;
+      let tx = 0;
+      let ty = 0;
+      let rot = 0;
+      if (!reduced && active) {
+        const since = poseSince / 1000;
+        switch (targetPose) {
+          case "greet": {
+            zoom = 1.045 + 0.006 * Math.sin(t * 1.4);
+            ty = 2.0 * Math.sin(since * 5.5) * Math.exp(-since * 2.4) + 1.0 * Math.sin(t * 1.8);
+            rot = 0.3 * Math.sin(t * 1.5);
+            break;
+          }
+          case "ask": {
+            zoom = 1.05 + 0.007 * Math.sin(t * 1.7);
+            tx = -1.2 + 0.8 * Math.sin(t * 0.9);
+            ty = -1.4 + 1.0 * Math.sin(t * 1.35);
+            rot = -0.65 + 0.35 * Math.sin(t * 1.2);
+            break;
+          }
+          case "emphasis": {
+            zoom = 1.05 + 0.006 * Math.sin(t * 1.8);
+            ty =
+              -2.6 * Math.max(0, Math.sin(since * 6.2)) * Math.exp(-since * 2.1) -
+              1.0 * frame.emphasis +
+              0.8 * Math.sin(t * 2.2);
+            rot = 0.35 * Math.sin(t * 1.4);
+            break;
+          }
+          case "explain": {
+            zoom = 1.045 + 0.008 * Math.sin(t * 2.0);
+            tx = 2.0 * Math.sin(t * 0.78);
+            ty = 1.1 * Math.sin(t * 1.45);
+            rot = 0.5 * Math.sin(t * 0.9 + 0.35);
+            break;
+          }
+          case "settle":
+          default: {
+            zoom = 1.036 + 0.007 * Math.sin(t * 0.7);
+            tx = 0.7 * Math.sin(t * 0.55);
+            ty = 1.0 * Math.sin(t * 0.8);
+            rot = 0.18 * Math.sin(t * 0.6);
+            break;
+          }
+        }
+      }
+
+      const blink = blinkRef.current;
+      if (!reduced) {
+        if (blink.nextAt === 0) blink.nextAt = now + 1600 + Math.random() * 1900;
+        if (now >= blink.nextAt) {
+          blink.startAt = now;
+          blink.nextAt = now + 2300 + Math.random() * 2400;
+        }
+      }
+      const blinkProgress = (now - blink.startAt) / 135;
+      const blinkAmount =
+        !reduced && blinkProgress >= 0 && blinkProgress < 1
+          ? Math.sin(Math.PI * blinkProgress)
+          : 0;
+
+      const applyMotion = () => {
+        ctx.save();
+        ctx.translate(320, 340);
+        ctx.scale(zoom, zoom);
+        ctx.rotate((rot * Math.PI) / 180);
+        ctx.translate(-320 + tx, -340 + ty);
+      };
+
+      const paintPose = (
+        poseId: AvatarPoseId,
+        alpha: number,
+        withFaceLayer: boolean
+      ) => {
+        const pose = AVATAR_POSE_ASSETS[poseId];
+        const img = cache.poses[poseId];
+        if (!img) return;
+        applyMotion();
+        ctx.globalAlpha *= alpha;
+        ctx.drawImage(img, 0, 0, size, size);
+        if (withFaceLayer) {
+          const baseAlpha = ctx.globalAlpha;
+          drawBlink(
+            ctx,
+            pose.eyes,
+            blinkAmount,
+            cache.skin[poseId] || "rgb(203,167,151)"
+          );
+          ctx.globalAlpha = baseAlpha;
+          const viseme: VisemeId = active ? frame.viseme : "rest";
+          const previousViseme: VisemeId = active ? frame.previousViseme : "rest";
+          drawMouth(
+            ctx,
+            pose.mouth,
+            viseme,
+            previousViseme,
+            active ? frame.visemeBlend : 1,
+            active ? frame.mouthScale : 1,
+            cache
+          );
+        }
+        ctx.restore();
+      };
+
+      if (poseState.previous && crossfade < 0.999) {
+        paintPose(poseState.previous, 1, false);
+        paintPose(poseState.current, crossfade, true);
+      } else {
+        paintPose(poseState.current, 1, true);
+      }
+
+      const nextAction = active ? frame.actionLabel : "Preparing to speak…";
+      if (liveActionRef.current !== nextAction) {
+        liveActionRef.current = nextAction;
+        setLiveAction(nextAction);
+      }
+    };
+
+    raf = requestAnimationFrame(draw);
+    return () => cancelAnimationFrame(raf);
+  }, [assetsReady]);
 
   const zoomClass = compact ? "scale-[1.72] origin-[50%_20%]" : "";
-  const showVideo = isSpeaking && !reducedMotion && !videoFailed;
-  const showVideoFrame = showVideo && videoReady;
+  const fallbackImage = isSpeaking ? POSTER_IMAGE : STATE_IMAGES[state];
+  const subtitle = isSpeaking ? liveAction || meta.subtitle : meta.subtitle;
 
   return (
     <div
@@ -131,9 +516,10 @@ export function InterviewAvatar({
         } ${meta.frame}`}
       >
         <div className={`absolute inset-0 ${meta.motion}`}>
-          <Image
-            src={isSpeaking ? POSTER_IMAGE : STATE_IMAGES[state]}
-            alt={`${name} — AI interviewer (${state})`}
+          <NextImage
+            src={fallbackImage}
+            alt=""
+            aria-hidden="true"
             fill
             priority
             sizes={compact ? "128px" : "320px"}
@@ -141,22 +527,16 @@ export function InterviewAvatar({
           />
         </div>
 
-        {/* Live-action speaking clip: real speech with hand movement */}
-        <video
-          ref={videoRef}
-          src={SPEAKING_VIDEO}
-          poster={POSTER_IMAGE}
-          muted
-          loop
-          playsInline
-          preload="auto"
-          aria-hidden="true"
-          onLoadedData={() => setVideoReady(true)}
-          onCanPlay={() => setVideoReady(true)}
-          onError={() => setVideoFailed(true)}
-          className={`pointer-events-none absolute inset-0 h-full w-full object-cover object-center transition-opacity duration-200 ${
-            showVideoFrame ? "opacity-100" : "opacity-0"
-          } ${zoomClass}`}
+        {/* Live canvas avatar: gesture poses + audio-synced mouth rig */}
+        <canvas
+          ref={canvasRef}
+          width={AVATAR_IMAGE_SIZE}
+          height={AVATAR_IMAGE_SIZE}
+          role="img"
+          aria-label={`${name} — AI interviewer (${state})`}
+          className={`pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-200 ${zoomClass} ${
+            assetsReady ? "opacity-100" : "opacity-0"
+          }`}
         />
 
         {/* Thinking dimmer */}
@@ -225,7 +605,7 @@ export function InterviewAvatar({
         {/* Listening attentive cue (subtle nod bubble) */}
         {isListening && !compact && (
           <div className="pointer-events-none absolute right-2.5 bottom-12 z-10 px-2 py-1 rounded-full bg-emerald-950/80 backdrop-blur border border-emerald-500/30 text-[10px] font-medium text-emerald-200 flex items-center gap-1">
-            <span className="inline-block animate-bounce">🙂</span>
+            <span className="inline-block animate-bounce">♪</span>
             <span>Nodding along</span>
           </div>
         )}
@@ -267,9 +647,9 @@ export function InterviewAvatar({
 
       {/* Spoken Status Subtitle */}
       {!compact && (
-        <div className="mt-3 flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900/80 border border-slate-800 text-[11px] text-slate-400">
+        <div className="mt-3 flex items-center gap-2 px-3 py-1 rounded-full bg-slate-900/80 border border-slate-800 text-[11px] text-slate-400 max-w-full">
           <Sparkles className="h-3 w-3 text-blue-400 shrink-0" />
-          <span>{meta.subtitle}</span>
+          <span className="truncate">{subtitle}</span>
         </div>
       )}
     </div>
