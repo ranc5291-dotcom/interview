@@ -1,0 +1,45 @@
+{
+  "size": 640,
+  "poses": {
+    "greet": {
+      "label": "Warm greeting",
+      "mouth": {
+        "cx": 323.5,
+        "cy": 155.5,
+        "width": 47.0
+      }
+    },
+    "explain": {
+      "label": "Open-hand explanation",
+      "mouth": {
+        "cx": 321.2,
+        "cy": 177.5,
+        "width": 43.5
+      }
+    },
+    "ask": {
+      "label": "Asking a question",
+      "mouth": {
+        "cx": 313.9,
+        "cy": 150.5,
+        "width": 47.8
+      }
+    },
+    "emphasis": {
+      "label": "Making a key point",
+      "mouth": {
+        "cx": 320.0,
+        "cy": 147.0,
+        "width": 46.0
+      }
+    },
+    "settle": {
+      "label": "Calm wrap-up",
+      "mouth": {
+        "cx": 320.5,
+        "cy": 169.0,
+        "width": 47.0
+      }
+    }
+  }
+}
