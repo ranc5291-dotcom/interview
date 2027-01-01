@@ -110,6 +110,11 @@ function sectionForLanguage(lang: string): QuestionSection {
   return SECTION_BY_LANGUAGE[normalizeCodingLanguage(lang)] ?? 'javascript';
 }
 
+/** Public helper so the workspace can keep the question section/language badge in sync. */
+export function sectionForCodingLanguage(lang: string): QuestionSection {
+  return sectionForLanguage(lang);
+}
+
 /** Best language key for a pack used in coding-question eligibility checks. */
 function packLanguage(pack: TopicKnowledgePack): string {
   if (pack.key === 'golang') return 'go';
@@ -487,17 +492,31 @@ export function ensureStagedPlan(plan: PlannedQuestion[], config: PlanConfig): P
     };
 
     if (stage === 'coding') {
-      const lang = q.type === 'sql' ? 'sql' : normalizeCodingLanguage(q.language || config.programmingLanguage || 'javascript');
+      const isSql = q.type === 'sql' || String(q.language || '').toLowerCase().trim() === 'sql';
+      // The configured/selected language is authoritative so the editor,
+      // starter template, question label and executed language always agree.
+      const lang = isSql
+        ? 'sql'
+        : normalizeCodingLanguage(config.programmingLanguage || q.language || 'javascript');
+      const originalLang = normalizeCodingLanguage(q.language);
       // Never show a full solution in the editor. If a stored/AI-generated starter
-      // does not look like a TODO stub, replace it with a safe generated stub.
+      // does not look like a TODO stub (or is in a different language), replace
+      // it with a safe generated stub in the selected language.
       const rawStarter = typeof q.starterCode === 'string' ? q.starterCode.trim() : '';
       const looksLikeStub = Boolean(rawStarter) && /\bTODO\b|your (code|solution|implementation) here|implement (your|the)\b/i.test(rawStarter);
+      const keepRawStarter = looksLikeStub && (isSql ? originalLang === 'sql' : originalLang === lang);
       q = {
         ...q,
+        type: isSql ? 'sql' : 'coding',
         language: lang,
-        starterCode: looksLikeStub
+        section: isSql ? 'sql' : sectionForLanguage(lang),
+        starterCode: keepRawStarter
           ? rawStarter
-          : getStarterTemplateForLanguage({ ...q, language: lang, starterCode: undefined }, lang),
+          : getStarterTemplateForLanguage(
+              { ...q, type: isSql ? 'sql' : 'coding', language: lang, starterCode: undefined },
+              lang
+            ),
+        displayText: formatCodingDisplayTextForLanguage(q.displayText || q.prompt, lang),
       };
     }
 
@@ -553,11 +572,27 @@ const SQL_TODO_STUB = `-- TODO: Replace this placeholder with your solution quer
 SELECT 1 AS todo;
 `;
 
+/** Ensure the visible problem text always shows the language actually selected. */
+export function formatCodingDisplayTextForLanguage(
+  displayText: string | undefined,
+  lang: string
+): string {
+  const normalized = normalizeCodingLanguage(lang);
+  const base = (displayText || '').trim();
+  const languageLine = `Language: ${normalized}`;
+  if (!base) return languageLine;
+  if (/^Language:\s*.*$/im.test(base)) {
+    return base.replace(/^Language:\s*.*$/im, languageLine);
+  }
+  return `${base}\n\n${languageLine}`;
+}
+
 export function getStarterTemplateForLanguage(question: PlannedQuestion, lang: string): string {
   const normalized = normalizeCodingLanguage(lang);
 
   if (question.type === 'sql' || normalized === 'sql') {
-    return question.starterCode?.trim() ? question.starterCode : SQL_TODO_STUB;
+    const rawSqlStarter = question.starterCode?.trim() || '';
+    return /\bTODO\b/i.test(rawSqlStarter) ? rawSqlStarter : SQL_TODO_STUB;
   }
 
   // Knowledge-bank coding questions can generate a language-appropriate TODO stub on demand.
