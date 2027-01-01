@@ -1,6 +1,7 @@
 "use client";
 
 import Image from "next/image";
+import { useEffect, useRef, useState } from "react";
 import { Loader2, Volume2, Mic, Sparkles, CheckCircle2 } from "lucide-react";
 
 export type AvatarState = "idle" | "thinking" | "speaking" | "listening";
@@ -13,53 +14,109 @@ type Props = {
   onMaximize?: () => void;
 };
 
+const SPEAKING_VIDEO = "/interviewer-zennat-speaking.mp4";
+const POSTER_IMAGE = "/interviewer-zennat-poster.jpg";
+
+const STATE_IMAGES: Record<Exclude<AvatarState, "speaking">, string> = {
+  idle: POSTER_IMAGE,
+  listening: "/interviewer-zennat-listening.jpg",
+  thinking: "/interviewer-zennat-thinking.jpg",
+};
+
 const STATUS_META: Record<
   AvatarState,
   { label: string; subtitle: string; frame: string; motion: string }
 > = {
   speaking: {
     label: "Speaking",
-    subtitle: "Interviewer is asking a question...",
+    subtitle: "ZenNat is speaking with natural hand gestures",
     frame: "border-blue-500 shadow-blue-500/25 ring-4 ring-blue-500/20",
-    motion: "avatar-photo-speaking",
+    motion: "avatar-hr-speaking",
   },
   listening: {
     label: "Listening",
-    subtitle: "Listening to your answer — speak clearly",
+    subtitle: "Listening attentively — nod, speak clearly",
     frame: "border-emerald-500 shadow-emerald-500/25 ring-4 ring-emerald-500/20",
-    motion: "avatar-photo-listening",
+    motion: "avatar-hr-listening",
   },
   thinking: {
     label: "Thinking",
-    subtitle: "Evaluating response & preparing next question",
+    subtitle: "Considering your answer & preparing a follow-up",
     frame: "border-amber-400 shadow-amber-400/25 ring-4 ring-amber-400/20",
-    motion: "avatar-photo-thinking",
+    motion: "avatar-hr-thinking",
   },
   idle: {
     label: "Ready",
-    subtitle: "Waiting for your input or next action",
+    subtitle: "ZenNat is ready when you are",
     frame: "border-slate-800 shadow-black/60",
-    motion: "avatar-photo-idle",
+    motion: "avatar-hr-idle",
   },
 };
 
 const EQ_BARS = [12, 20, 9, 17, 8];
 
 /**
- * Photorealistic AI interviewer avatar.
- * Uses a real human portrait with subtle live motion (breathing while idle,
- * animated voice bars while speaking, attentive glow while listening, and a
- * dimmed focus state with thinking dots while evaluating).
+ * Photorealistic AI interviewer (ZenNat) with human HR behaviours:
+ * - Speaking: looping live-action clip of ZenNat talking with hand gestures.
+ * - Listening: attentive pose with gentle nodding.
+ * - Thinking: thoughtful pose with a slow head tilt, dimmer and animated dots.
+ * - Idle: warm portrait with natural breathing.
+ * Respects prefers-reduced-motion and falls back to the still poster if the
+ * video cannot load.
  */
 export function InterviewAvatar({
   state,
-  name = "Sarah Jenkins",
-  title = "Staff Technical Interviewer",
+  name = "ZenNat",
+  title = "Senior HR & Technical Interviewer",
   compact = false,
 }: Props) {
   const meta = STATUS_META[state];
   const isSpeaking = state === "speaking";
   const isListening = state === "listening";
+  const isThinking = state === "thinking";
+
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const [videoReady, setVideoReady] = useState(false);
+  const [videoFailed, setVideoFailed] = useState(false);
+  const [reducedMotion, setReducedMotion] = useState(false);
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const query = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const update = () => setReducedMotion(query.matches);
+    update();
+    query.addEventListener?.("change", update);
+    return () => query.removeEventListener?.("change", update);
+  }, []);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+
+    if (state === "speaking" && !reducedMotion && !videoFailed) {
+      try {
+        video.currentTime = 0;
+      } catch {
+        // Metadata may not be loaded yet; the loop starts at 0 anyway.
+      }
+      const playPromise = video.play();
+      if (playPromise && typeof playPromise.catch === "function") {
+        playPromise.catch(() => {
+          // Autoplay or decode failure: the still poster remains visible.
+        });
+      }
+    } else {
+      try {
+        video.pause();
+      } catch {
+        // ignore
+      }
+    }
+  }, [state, reducedMotion, videoFailed]);
+
+  const zoomClass = compact ? "scale-[1.72] origin-[50%_20%]" : "";
+  const showVideo = isSpeaking && !reducedMotion && !videoFailed;
+  const showVideoFrame = showVideo && videoReady;
 
   return (
     <div
@@ -73,23 +130,38 @@ export function InterviewAvatar({
           compact ? "h-32 w-32" : "w-full aspect-square max-h-64"
         } ${meta.frame}`}
       >
-        {/* Real human portrait with state-driven motion */}
         <div className={`absolute inset-0 ${meta.motion}`}>
           <Image
-            src="/interviewer-sarah.jpg"
+            src={isSpeaking ? POSTER_IMAGE : STATE_IMAGES[state]}
             alt={`${name} — AI interviewer (${state})`}
             fill
             priority
             sizes={compact ? "128px" : "320px"}
-            className={`object-cover object-center ${
-              compact ? "scale-[1.45] origin-[52%_32%]" : ""
-            }`}
+            className={`object-cover object-center ${zoomClass}`}
           />
         </div>
 
+        {/* Live-action speaking clip: real speech with hand movement */}
+        <video
+          ref={videoRef}
+          src={SPEAKING_VIDEO}
+          poster={POSTER_IMAGE}
+          muted
+          loop
+          playsInline
+          preload="auto"
+          aria-hidden="true"
+          onLoadedData={() => setVideoReady(true)}
+          onCanPlay={() => setVideoReady(true)}
+          onError={() => setVideoFailed(true)}
+          className={`pointer-events-none absolute inset-0 h-full w-full object-cover object-center transition-opacity duration-200 ${
+            showVideoFrame ? "opacity-100" : "opacity-0"
+          } ${zoomClass}`}
+        />
+
         {/* Thinking dimmer */}
-        {state === "thinking" && (
-          <div className="pointer-events-none absolute inset-0 bg-slate-950/45 backdrop-blur-[1px]" />
+        {isThinking && (
+          <div className="pointer-events-none absolute inset-0 bg-slate-950/40 backdrop-blur-[1px]" />
         )}
 
         {/* Speaking / listening color aura */}
@@ -107,7 +179,7 @@ export function InterviewAvatar({
         <div className="absolute top-2.5 inset-x-2.5 flex items-center justify-between z-10">
           <div className="flex items-center gap-1.5 px-2 py-0.5 rounded-full bg-slate-950/80 backdrop-blur border border-slate-700/60 text-[10px] text-slate-200 font-medium">
             <span className="h-1.5 w-1.5 rounded-full bg-red-500 animate-ping" />
-            <span>{compact ? "SARAH" : "AI INTERVIEWER"}</span>
+            <span>{compact ? "ZENNAT" : "AI INTERVIEWER · HR"}</span>
           </div>
 
           <div className="flex items-center gap-1 px-2 py-0.5 rounded-full bg-slate-950/80 backdrop-blur border border-slate-700/60 text-[10px]">
@@ -121,7 +193,7 @@ export function InterviewAvatar({
                 <Mic className="h-3 w-3 animate-bounce" />
                 Listening
               </span>
-            ) : state === "thinking" ? (
+            ) : isThinking ? (
               <span className="text-amber-400 flex items-center gap-1 font-semibold">
                 <Loader2 className="h-3 w-3 animate-spin" />
                 Thinking
@@ -136,15 +208,25 @@ export function InterviewAvatar({
         </div>
 
         {/* Thinking dots overlay */}
-        {state === "thinking" && (
-          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-1.5">
-            {[0, 0.18, 0.36].map((delay) => (
-              <span
-                key={delay}
-                className="h-2 w-2 rounded-full bg-amber-300 animate-bounce shadow-lg shadow-amber-500/40"
-                style={{ animationDelay: `${delay}s` }}
-              />
-            ))}
+        {isThinking && (
+          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+            <div className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-full bg-slate-950/70 backdrop-blur border border-amber-400/30">
+              {[0, 0.18, 0.36].map((delay) => (
+                <span
+                  key={delay}
+                  className="h-2 w-2 rounded-full bg-amber-300 animate-bounce shadow-lg shadow-amber-500/40"
+                  style={{ animationDelay: `${delay}s` }}
+                />
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* Listening attentive cue (subtle nod bubble) */}
+        {isListening && !compact && (
+          <div className="pointer-events-none absolute right-2.5 bottom-12 z-10 px-2 py-1 rounded-full bg-emerald-950/80 backdrop-blur border border-emerald-500/30 text-[10px] font-medium text-emerald-200 flex items-center gap-1">
+            <span className="inline-block animate-bounce">🙂</span>
+            <span>Nodding along</span>
           </div>
         )}
 
