@@ -1462,6 +1462,41 @@ async function runFlowTests() {
     assert.equal(res.evaluation!.completeness, 7);
     assert.equal(res.evaluation!.communication, 7);
   });
+
+  await test('full interview (60 min) includes SQL queries and database schema design', () => {
+    const plan = buildQuestionPlan({
+      topic: 'Full-Stack Engineering',
+      mode: 'full',
+      difficulty: 'intermediate',
+      programmingLanguage: 'javascript',
+      durationMinutes: 60,
+    });
+    const hasSqlTechnical = plan.some((q) => q.stage === 'technical' && q.section === 'sql');
+    const hasSqlCoding = plan.some((q) => q.stage === 'coding' && q.type === 'sql' && q.language === 'sql');
+    const hasDbDesign = plan.some((q) => q.stage === 'system_design' && q.id === 'sd-saas-db');
+    assert.ok(hasSqlTechnical, 'full interview should include a SQL/DBMS technical question');
+    assert.ok(hasSqlCoding, 'full interview (60 min) should include a SQL query coding challenge');
+    assert.ok(hasDbDesign, 'full interview (60 min) should include database schema design');
+  });
+
+  await test('conversational candidate questions are answered without failing the active question', async () => {
+    const provider = new MockProvider();
+    let state = await advanceToStage(provider, baseConfig({ durationMinutes: 15 }), 'technical');
+    const beforeIndex = state.currentQuestionIndex;
+    const res = await processConversation(
+      provider,
+      state,
+      'By the way, how many questions are left in this round?'
+    );
+    state = res.updatedState;
+    assert.equal(res.evaluation, undefined, 'conversational question should not be scored as a wrong answer');
+    assert.equal(state.phase, 'technical');
+    assert.equal(state.currentQuestionIndex, beforeIndex);
+    assert.ok(
+      provider.systemLog[provider.systemLog.length - 1].includes('Answer their question directly, accurately, and conversationally FIRST'),
+      'interviewer prompt should instruct answering the candidate question first'
+    );
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
