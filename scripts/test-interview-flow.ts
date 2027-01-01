@@ -46,6 +46,14 @@ import {
   type QuestionStage,
 } from '../src/lib/interview/knowledge-types';
 import { formatTextForSpeech, splitTextIntoSpeechChunks } from '../src/lib/interview/speech-pronunciation';
+import {
+  buildGestureBeats,
+  buildSpeechPlan,
+  classifySpeechIntent,
+  sampleGestureBeats,
+  wordToVisemeTokens,
+} from '../src/lib/avatar/visemes';
+import { decodeWordTimings } from '../src/lib/avatar/tts-timing';
 
 // ─────────────────────────────────────────────────────────────────────────────
 // Mock AI Provider
@@ -986,6 +994,67 @@ async function runFlowTests() {
     );
     assert.ok(chunks.length >= 2);
     assert.ok(chunks.every((chunk) => chunk.length <= 40));
+  });
+
+  await test('avatar speech plan turns word timings into ordered viseme cues', () => {
+    const words = [
+      { text: 'Hello', offsetMs: 100, durationMs: 520 },
+      { text: 'ZenNat', offsetMs: 760, durationMs: 480 },
+      { text: 'how', offsetMs: 1420, durationMs: 180 },
+      { text: 'are', offsetMs: 1600, durationMs: 140 },
+      { text: 'you?', offsetMs: 1740, durationMs: 260 },
+    ];
+    const plan = buildSpeechPlan('Hello ZenNat how are you?', { wordTimings: words });
+    assert.equal(plan.intent, 'question');
+    assert.ok(plan.cues.length >= 8, 'expected a viseme cue per sound');
+    for (let i = 0; i < plan.cues.length; i += 1) {
+      const cue = plan.cues[i];
+      const word = words[cue.wordIndex];
+      assert.ok(cue.startMs >= word.offsetMs - 0.01, 'cue starts inside its word window');
+      assert.ok(cue.endMs <= word.offsetMs + word.durationMs + 0.01, 'cue ends inside its word window');
+      if (i > 0) assert.ok(cue.startMs >= plan.cues[i - 1].startMs);
+    }
+    // Pauses between words must not emit mouth movement cues.
+    const gapCue = plan.cues.find((c) => c.startMs > 620 && c.startMs < 760);
+    assert.equal(gapCue, undefined);
+    // Fallback timings still cover every spoken word when the engine gives none.
+    const fallback = buildSpeechPlan('Great answer, thank you.', { durationMs: 2400 });
+    assert.equal(fallback.words.length, 4);
+    assert.ok(fallback.cues.every((c) => c.endMs <= fallback.durationMs));
+  });
+
+  await test('avatar intents and gestures vary by sentence purpose instead of looping', () => {
+    assert.equal(classifySpeechIntent("Hello! I'm ZenNat, your interviewer today."), 'greeting');
+    assert.equal(classifySpeechIntent('Can you explain how a hash map works?'), 'question');
+    assert.equal(classifySpeechIntent("That's correct, nice work."), 'affirmation');
+    assert.equal(classifySpeechIntent('The key point is the time complexity trade-off.'), 'emphasis');
+    assert.equal(classifySpeechIntent('Thank you for your time. That wraps up our interview.'), 'closing');
+    assert.equal(classifySpeechIntent('Let me explain with an example.'), 'explanation');
+
+    const greeting = buildGestureBeats('greeting', 0, 2600);
+    assert.deepEqual(greeting.map((b) => b.pose), ['greet', 'explain']);
+
+    const longA = buildGestureBeats('explanation', 0, 7000).map((b) => b.pose);
+    const longB = buildGestureBeats('explanation', 1, 7000).map((b) => b.pose);
+    assert.ok(longA.length >= 3 && new Set(longA).size >= 2, 'long explanations should use several gestures');
+    assert.notDeepEqual(longA, longB, 'consecutive explanations should not repeat the same sequence');
+    assert.equal(sampleGestureBeats(buildGestureBeats('question', 0, 1800), 900).pose, 'ask');
+
+    const pauseTokens = wordToVisemeTokens('Pause');
+    assert.ok(pauseTokens.some((t) => t.viseme === 'M'), 'P closes the lips');
+    assert.ok(pauseTokens.some((t) => t.viseme === 'OH'), 'au vowel rounds the mouth');
+    assert.ok(wordToVisemeTokens('cat').some((t) => t.viseme === 'AA'), 'short a opens the mouth');
+  });
+
+  await test('avatar word-timing header decoder accepts backend payloads', () => {
+    const words = [
+      { text: 'Hello', offsetMs: 100, durationMs: 528.8 },
+      { text: 'ZenNat', offsetMs: 640, durationMs: 300 },
+    ];
+    const base64 = Buffer.from(JSON.stringify(words), 'utf8').toString('base64');
+    assert.deepEqual(decodeWordTimings(base64), words);
+    assert.deepEqual(decodeWordTimings('not-valid-base64!'), []);
+    assert.deepEqual(decodeWordTimings(null), []);
   });
 
   await test('low time jumps to the conclusion; time up goes straight to done', async () => {
