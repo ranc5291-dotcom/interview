@@ -43,3 +43,9 @@ next-env.d.ts
 
 # OCR model data (auto-downloaded at runtime)
 *.traineddata
+
+# python interview backend
+__pycache__/
+*.py[cod]
+.venv/
+backend/.pytest_cache/
