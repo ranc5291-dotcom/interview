@@ -7,6 +7,7 @@ robotic local system voices exposed by the Web Speech API.
 from __future__ import annotations
 
 import re
+from typing import Any
 
 try:  # pragma: no cover - import guard is exercised via availability()
     import edge_tts
@@ -154,3 +155,63 @@ async def synthesize_speech(
     if not audio:
         raise RuntimeError("The neural voice service returned no audio.")
     return audio
+
+
+def _word_timing(chunk: dict[str, Any]) -> dict[str, Any] | None:
+    """Convert one edge-tts WordBoundary event to browser-friendly milliseconds.
+
+    edge-tts reports ``offset`` and ``duration`` in 100-nanosecond ticks.
+    """
+    text = str(chunk.get("text") or "").strip()
+    offset = chunk.get("offset")
+    duration = chunk.get("duration")
+    if not text or not isinstance(offset, (int, float)) or not isinstance(duration, (int, float)):
+        return None
+    return {
+        "text": text,
+        "offsetMs": round(max(0.0, offset) / 10_000.0, 1),
+        "durationMs": round(max(1_000.0, duration) / 10_000.0, 1),
+    }
+
+
+async def synthesize_speech_timed(
+    text: str,
+    voice: str = DEFAULT_VOICE,
+    rate: str = DEFAULT_RATE,
+    pitch: str = DEFAULT_PITCH,
+    volume: str = DEFAULT_VOLUME,
+) -> tuple[bytes, list[dict[str, Any]]]:
+    """Render MP3 audio plus per-word timing marks for lip-synced playback.
+
+    Returns ``(audio_bytes, words)`` where each word looks like
+    ``{"text": "Hello", "offsetMs": 100.0, "durationMs": 528.8}``.
+    """
+    if edge_tts is None:
+        raise TTSUnavailableError(
+            "edge-tts is not installed. Run: python -m pip install -r backend/requirements.txt"
+        )
+
+    communicate = edge_tts.Communicate(
+        text,
+        voice,
+        rate=rate,
+        pitch=pitch,
+        volume=volume,
+        boundary="WordBoundary",
+    )
+    audio_parts: list[bytes] = []
+    words: list[dict[str, Any]] = []
+    async for chunk in communicate.stream():
+        chunk_type = chunk.get("type")
+        if chunk_type == "audio" and chunk.get("data"):
+            audio_parts.append(chunk["data"])
+        elif chunk_type == "WordBoundary":
+            timing = _word_timing(chunk)
+            if timing is not None:
+                words.append(timing)
+
+    audio = b"".join(audio_parts)
+    if not audio:
+        raise RuntimeError("The neural voice service returned no audio.")
+    words.sort(key=lambda item: item["offsetMs"])
+    return audio, words
