@@ -8,8 +8,12 @@ const TTS_TIMEOUT_MS = 25_000;
 
 /**
  * Proxy neural interviewer speech to the Python FastAPI backend.
- * Returns 503 with { fallback: true } when the backend is offline so the
- * client can seamlessly fall back to the browser speech synthesizer.
+ *
+ * Prefers `/tts/timed`, which returns the MP3 plus a base64 JSON header of
+ * per-word timings (`X-TTS-Words`) used by the avatar for accurate lip-sync.
+ * Falls back to the legacy `/tts` endpoint for older backends. Returns 503
+ * with { fallback: true } when the backend is offline so the client can
+ * seamlessly fall back to the browser speech synthesizer.
  */
 export async function POST(request: NextRequest) {
   try {
@@ -31,15 +35,22 @@ export async function POST(request: NextRequest) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), TTS_TIMEOUT_MS);
 
-    let backendResponse: Response;
-    try {
-      backendResponse = await fetch(`${BACKEND_URL}/tts`, {
+    const postBackend = (path: '/tts/timed' | '/tts') =>
+      fetch(`${BACKEND_URL}${path}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
         signal: controller.signal,
         cache: 'no-store',
       });
+
+    let backendResponse: Response;
+    try {
+      backendResponse = await postBackend('/tts/timed');
+      // Older backend without the timed route: keep working with plain audio.
+      if (backendResponse.status === 404 || backendResponse.status === 405) {
+        backendResponse = await postBackend('/tts');
+      }
     } catch (error) {
       console.warn('[/api/interview/tts] Neural voice backend unavailable:', error);
       return NextResponse.json(
@@ -75,15 +86,21 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    const headers: Record<string, string> = {
+      'Content-Type': contentType,
+      'Content-Length': String(audio.byteLength),
+      'Cache-Control': 'no-store',
+      'X-Voice-Engine': backendResponse.headers.get('x-tts-engine') || 'edge-tts',
+      'X-Voice-Id': backendResponse.headers.get('x-tts-voice') || 'en-US-AvaNeural',
+    };
+    const wordTimings = backendResponse.headers.get('x-tts-words');
+    if (wordTimings) {
+      headers['X-TTS-Words'] = wordTimings;
+    }
+
     return new NextResponse(Buffer.from(audio), {
       status: 200,
-      headers: {
-        'Content-Type': contentType,
-        'Content-Length': String(audio.byteLength),
-        'Cache-Control': 'no-store',
-        'X-Voice-Engine': backendResponse.headers.get('x-tts-engine') || 'edge-tts',
-        'X-Voice-Id': backendResponse.headers.get('x-tts-voice') || 'en-US-AvaNeural',
-      },
+      headers,
     });
   } catch (error) {
     console.error('[/api/interview/tts] Error:', error);
