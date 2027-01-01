@@ -12,6 +12,7 @@ import { CodeEditorPanel, type ExecutionMeta } from "@/components/interview/Code
 import { QuestionPanel } from "@/components/interview/QuestionPanel";
 import { StageStepper } from "@/components/interview/StageStepper";
 import { InterviewAvatar } from "@/components/interview/InterviewAvatar";
+import { CodingReadOverlay } from "@/components/interview/CodingReadOverlay";
 import { InterviewStartupDialog } from "@/components/interview/InterviewStartupDialog";
 import { useVoiceRecorder } from "@/hooks/useVoiceRecorder";
 import { avatarSpeech } from "@/lib/avatar/speech-controller";
@@ -132,9 +133,13 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const [showFloatingAvatar, setShowFloatingAvatar] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fullscreenNotice, setFullscreenNotice] = useState<string | null>(null);
+  // 60-second "understand the problem" read phase shown when a coding question starts.
+  const [codingRead, setCodingRead] = useState<{ qid: string; until: number } | null>(null);
 
   // Avatar state: idle | thinking | speaking | listening
   const [avatarState, setAvatarState] = useState<"idle" | "thinking" | "speaking" | "listening">("idle");
+  // Fullscreen chrome: the top bar hides until the mouse nears the top edge.
+  const [headerHovered, setHeaderHovered] = useState(false);
 
   const messagesContainerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
@@ -145,6 +150,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   const [showStartupDialog, setShowStartupDialog] = useState(true);
   const [sessionReady, setSessionReady] = useState(false);
+  const immersiveHidden = isFullscreen && sessionReady && !headerHovered;
   const [screenShareActive, setScreenShareActive] = useState(false);
   const [isAnalyzingScreen, setIsAnalyzingScreen] = useState(false);
   const [, setLastScreenAnalysis] = useState<string | null>(null);
@@ -168,6 +174,9 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const audioUrlRef = useRef<string | null>(null);
   const speakSessionRef = useRef(0);
   const hasInitializedRef = useRef(false);
+  const codingAutoFsRef = useRef(false);
+  const codingReadRef = useRef<string | null>(null);
+  const sessionFsRef = useRef(false);
   const sendMessageRef = useRef<
     (overrideText?: string, options?: { codeContext?: CodeContextInput }) => Promise<void>
   >(async () => {});
@@ -186,27 +195,40 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   useEffect(() => { isAutoModeRef.current = isAutoMode; }, [isAutoMode]);
 
   // ── Fullscreen interview room ──
+  const sessionReadyRef = useRef(false);
+  const isEndingSessionRef = useRef(false);
+  useEffect(() => { sessionReadyRef.current = sessionReady; }, [sessionReady]);
+  useEffect(() => { isEndingSessionRef.current = isEndingSession; }, [isEndingSession]);
+
   useEffect(() => {
     const syncFullscreen = () => {
       const active = Boolean(document.fullscreenElement);
       setIsFullscreen(active);
-      if (active) setFullscreenNotice(null);
+      if (active) {
+        setFullscreenNotice(null);
+      } else if (sessionReadyRef.current && !isEndingSessionRef.current) {
+        setFullscreenNotice(
+          "Fullscreen was exited. Re-enter fullscreen so the bottom taskbar stays hidden during the interview."
+        );
+      }
     };
     document.addEventListener("fullscreenchange", syncFullscreen);
     syncFullscreen();
     return () => document.removeEventListener("fullscreenchange", syncFullscreen);
   }, []);
 
-  const enterInterviewFullscreen = useCallback(async () => {
+  const enterInterviewFullscreen = useCallback(async (options?: { silent?: boolean }) => {
     try {
       const root = document.documentElement;
       if (!document.fullscreenElement && root.requestFullscreen) {
         await root.requestFullscreen();
       }
     } catch {
-      setFullscreenNotice(
-        "Fullscreen was blocked by your browser. Click the Fullscreen button in the top bar to enter fullscreen."
-      );
+      if (!options?.silent) {
+        setFullscreenNotice(
+          "Fullscreen was blocked by your browser. Click the Fullscreen button to hide the taskbar."
+        );
+      }
     }
   }, []);
 
@@ -296,6 +318,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   useEffect(() => { startVoiceRef.current = startVoice; }, [startVoice]);
   useEffect(() => { cancelVoiceRef.current = cancelVoice; }, [cancelVoice]);
+
+  // Immersive coding: during the coding stage with the workspace open only the
+  // code environment stays visible — sides, camera watch panel and footer hide.
+  const codingImmersive = phase === "coding" && view === "code";
 
   // Derive the displayed avatar state from explicit TTS/LLM states + live voice flags
   const displayAvatarState: "idle" | "thinking" | "speaking" | "listening" =
@@ -387,6 +413,47 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       finishInterview("time_up");
     }
   }, [sessionReady, timeLeft, finishInterview]);
+
+  // Coding round: silently request fullscreen if a user gesture is active; otherwise the slim bar offers 1-click entry.
+  useEffect(() => {
+    if (phase !== "coding") {
+      codingAutoFsRef.current = false;
+      codingReadRef.current = null;
+      return;
+    }
+    if (sessionReady && !codingAutoFsRef.current) {
+      codingAutoFsRef.current = true;
+      void enterInterviewFullscreen({ silent: true });
+    }
+  }, [phase, sessionReady, enterInterviewFullscreen]);
+
+  // Interview running: keep fullscreen on so browser/OS chrome stays hidden.
+  useEffect(() => {
+    if (!sessionReady || isEndingSession) return;
+    if (sessionFsRef.current) return;
+    sessionFsRef.current = true;
+    void enterInterviewFullscreen({ silent: true });
+  }, [sessionReady, isEndingSession, enterInterviewFullscreen]);
+
+  // 60-second "understand the problem" read phase for each coding question.
+  useEffect(() => {
+    if (phase !== "coding" || view !== "code" || !interviewState) return;
+    const active = getActiveQuestion(interviewState.questionPlan, interviewState.currentQuestionIndex);
+    if (!active || (active.type !== "coding" && active.type !== "sql")) return;
+    if (codingReadRef.current === active.id) return;
+    codingReadRef.current = active.id;
+    const startTimer = setTimeout(() => {
+      setCodingRead({ qid: active.id, until: Date.now() + 60_000 });
+    }, 0);
+    const endTimer = setTimeout(() => {
+      setCodingRead((current) => (current?.qid === active.id ? null : current));
+    }, 60_000);
+    return () => {
+      clearTimeout(startTimer);
+      clearTimeout(endTimer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [phase, view, interviewState?.currentQuestionIndex, interviewState?.questionPlan?.length]);
 
   // Load configuration from sessionStorage
   useEffect(() => {
@@ -838,18 +905,34 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         setPhase(nextPhase);
         // The workspace only opens for the Coding Test stage; other stages use chat.
         if (nextPhase === "coding") {
-          if (currentState.phase !== "coding") setView("code");
+          if (currentState.phase !== "coding") {
+            setView("code");
+            // Coding round: go fullscreen immediately so only the code
+            // environment is on screen; sides hide automatically.
+            void enterInterviewFullscreen({ silent: true });
+          }
         } else {
           setView("chat");
         }
-        if (data.state.config?.programmingLanguage) {
-          const nextLang = String(data.state.config.programmingLanguage).toLowerCase();
-          if (nextLang !== selectedLanguageRef.current && DEFAULT_CODE_BY_LANG[nextLang]) {
-            selectedLanguageRef.current = nextLang;
-            setSelectedLanguage(nextLang);
-            const activeQ = getActiveQuestion(data.state.questionPlan, data.state.currentQuestionIndex);
-            setCodeContent(activeQ ? getStarterTemplateForLanguage(activeQ, nextLang) : DEFAULT_CODE_BY_LANG[nextLang]);
-          }
+        const activeQ = getActiveQuestion(data.state.questionPlan, data.state.currentQuestionIndex);
+        const questionChanged =
+          data.state.currentQuestionIndex !== currentState.currentQuestionIndex ||
+          nextPhase !== currentState.phase;
+        const targetLang =
+          activeQ?.type === "sql"
+            ? "sql"
+            : String(data.state.config?.programmingLanguage || "").toLowerCase();
+        if (targetLang && targetLang !== selectedLanguageRef.current && DEFAULT_CODE_BY_LANG[targetLang]) {
+          selectedLanguageRef.current = targetLang;
+          setSelectedLanguage(targetLang);
+          setCodeContent(activeQ ? getStarterTemplateForLanguage(activeQ, targetLang) : DEFAULT_CODE_BY_LANG[targetLang]);
+          setCodeOutput(`> Press 'Run Code' to execute your ${targetLang} solution...`);
+          setCodeStatus("idle");
+        } else if (nextPhase === "coding" && questionChanged && activeQ) {
+          const lang = selectedLanguageRef.current;
+          setCodeContent(getStarterTemplateForLanguage(activeQ, lang));
+          setCodeOutput(`> Press 'Run Code' to execute your ${lang} solution...`);
+          setCodeStatus("idle");
         }
         if (data.evaluation) setLastEvaluation(data.evaluation);
         setMessages(prev => [...prev, { role: "ai", content: data.response }]);
@@ -898,7 +981,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         }
       }
     }
-  }, [speak, finishInterview, stopNeuralAudio]);
+  }, [speak, finishInterview, stopNeuralAudio, enterInterviewFullscreen]);
 
   useEffect(() => { sendMessageRef.current = sendMessage; }, [sendMessage]);
 
@@ -1426,8 +1509,22 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         </div>
       )}
 
-      {/* ── Top Navigation Bar ── */}
-      <header className="flex h-14 shrink-0 items-center justify-between border-b border-slate-800/80 px-4 md:px-6 bg-slate-900/90 backdrop-blur z-20">
+      {/* Invisible hover strip so the hidden top bar can be revealed */}
+      {immersiveHidden && (
+        <div
+          className="fixed top-0 left-0 right-0 h-10 z-30"
+          onMouseEnter={() => setHeaderHovered(true)}
+        />
+      )}
+
+      {/* ── Top Navigation Bar ── auto-hides in fullscreen, reveals on hover */}
+      <header
+        onMouseEnter={() => setHeaderHovered(true)}
+        onMouseLeave={() => setHeaderHovered(false)}
+        className={`flex shrink-0 items-center justify-between border-b border-slate-800/80 px-4 md:px-6 bg-slate-900/90 backdrop-blur z-20 transition-all duration-300 overflow-hidden ${
+          immersiveHidden ? "h-0 border-none py-0" : "h-14"
+        }`}
+      >
         <div className="flex items-center gap-3 min-w-0">
           <div className="flex items-center gap-2">
             <span className="font-extrabold text-blue-400 tracking-wider text-sm md:text-base">VEYRIVO AI</span>
@@ -1462,7 +1559,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         </div>
       </header>
 
-      {fullscreenNotice && (
+      {fullscreenNotice && !codingImmersive && (
         <div className="flex items-center justify-between gap-3 px-4 py-1.5 text-xs bg-amber-950/60 border-b border-amber-700/60 text-amber-200 shrink-0">
           <span>{fullscreenNotice}</span>
           <div className="flex items-center gap-2 shrink-0">
@@ -1485,10 +1582,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       )}
 
       {/* ── Fixed 5-Stage Progress Stepper ── */}
-      {sessionReady && <StageStepper phase={phase} />}
+      {sessionReady && !codingImmersive && <StageStepper phase={phase} />}
 
       {/* ── Live Timeline Warning Banner ── */}
-      {sessionReady && !isEndingSession && timeLeft > 0 && timeLeft <= 120 && (
+      {sessionReady && !isEndingSession && !codingImmersive && timeLeft > 0 && timeLeft <= 120 && (
         <div className={`px-4 py-1.5 text-center text-xs font-medium border-b ${
           timeLeft <= 60
             ? "bg-red-950/70 border-red-800 text-red-200"
@@ -1504,7 +1601,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       <main className="flex flex-1 min-h-0 overflow-hidden">
 
         {/* ─── Left Panel: AI Interviewer Video Avatar ─── */}
-        <div className="hidden lg:flex w-72 xl:w-80 flex-col items-center gap-4 bg-slate-900/40 border-r border-slate-800/80 p-5 shrink-0 overflow-y-auto min-h-0">
+        <div className={`${codingImmersive ? "hidden" : "hidden lg:flex"} w-72 xl:w-80 flex-col items-center gap-4 bg-slate-900/40 border-r border-slate-800/80 p-5 shrink-0 overflow-y-auto min-h-0`}>
           <div className="w-full flex flex-col items-center">
             <div className="w-full text-center pb-3 border-b border-slate-800/60 mb-4">
               <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">AI Interviewer</span>
@@ -1606,7 +1703,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         <div className="flex flex-1 flex-col min-w-0 min-h-0 bg-slate-950">
 
           {/* View Tab Bar */}
-          <div className="flex h-11 shrink-0 items-center justify-between border-b border-slate-800/80 px-3 bg-slate-900/50">
+          <div className={`flex h-11 shrink-0 items-center justify-between border-b border-slate-800/80 px-3 bg-slate-900/50 ${codingImmersive ? "hidden" : ""}`}>
             <div className="flex items-center gap-1">
               <Button
                 variant={view === "chat" ? "secondary" : "ghost"}
@@ -1801,6 +1898,28 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
             </>
           ) : (
             <div className="relative flex-1 flex flex-col min-h-0">
+              {/* 60-second understand-the-problem read phase */}
+              {codingImmersive &&
+                codingRead &&
+                interviewState &&
+                (() => {
+                  const active = getActiveQuestion(
+                    interviewState.questionPlan,
+                    interviewState.currentQuestionIndex
+                  );
+                  if (!active || codingRead.qid !== active.id) return null;
+                  return (
+                    <CodingReadOverlay
+                      question={active}
+                      until={codingRead.until}
+                      language={selectedLanguage}
+                      onDismiss={() => {
+                        setCodingRead(null);
+                        if (!isFullscreen) void enterInterviewFullscreen();
+                      }}
+                    />
+                  );
+                })()}
               <CodeEditorPanel
                 language={selectedLanguage}
                 onLanguageChange={handleLanguageChange}
@@ -1826,7 +1945,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
               />
 
               {/* Floating Mini AI Avatar Clone in code mode */}
-              {showFloatingAvatar && (
+              {showFloatingAvatar && !codingImmersive && (
                 <div className="absolute top-12 right-4 z-20 pointer-events-auto">
                   <div className="p-2 rounded-2xl bg-[#1d1610]/95 backdrop-blur border border-[#5b4128] shadow-2xl shadow-black/50 flex flex-col items-center">
                     <div className="flex items-center justify-between w-full px-1 mb-1">
@@ -1843,12 +1962,22 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                   </div>
                 </div>
               )}
+              {codingImmersive && displayAvatarState === "speaking" && (
+                <div className="absolute top-12 right-4 z-20 pointer-events-auto animate-in fade-in duration-300">
+                  <div className="p-2 rounded-2xl bg-[#1d1610]/95 backdrop-blur border border-[#5b4128] shadow-2xl shadow-black/50 flex flex-col items-center">
+                    <div className="flex items-center justify-between w-full px-1 mb-1">
+                      <span className="text-[10px] font-bold text-amber-200/80">AI INTERVIEWER</span>
+                    </div>
+                    <InterviewAvatar state={displayAvatarState} name="ZenNat" compact={true} />
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </div>
 
         {/* ─── Right Panel: Candidate Camera Feed ─── */}
-        <div className="hidden md:flex w-64 xl:w-72 flex-col bg-slate-900/40 border-l border-slate-800/80 shrink-0 min-h-0 overflow-y-auto">
+        <div className={`${codingImmersive ? "hidden" : "hidden md:flex"} w-64 xl:w-72 flex-col bg-slate-900/40 border-l border-slate-800/80 shrink-0 min-h-0 overflow-y-auto`}>
           <div className="p-4 border-b border-slate-800/60 bg-slate-900/80">
             <div className="relative aspect-video rounded-xl overflow-hidden bg-black/90 border border-slate-800 shadow-inner flex items-center justify-center">
               {isCameraOn ? (
@@ -1895,8 +2024,44 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         </div>
       </main>
 
+      {/* Immersive coding: slim always-visible controls so the room stays usable */}
+      {codingImmersive && (
+        <div className="fixed top-3 right-3 z-50 flex items-center gap-2">
+          {isCameraOn && (
+            <span
+              className="flex items-center gap-1.5 text-[10px] font-bold tracking-wider px-2 py-1 rounded-md bg-slate-900/90 border border-red-500/40 text-slate-200"
+              title="Camera is active in the background"
+            >
+              <span className="h-1.5 w-1.5 rounded-full bg-red-500 animate-pulse" />
+              CAM
+            </span>
+          )}
+          {!isFullscreen && (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => void enterInterviewFullscreen()}
+              className="h-7 text-[10px] border-amber-600/70 bg-amber-950/80 text-amber-200 hover:bg-amber-900"
+            >
+              Fullscreen
+            </Button>
+          )}
+          <span className="text-xs font-mono font-bold px-2 py-1 rounded-md bg-slate-800/80 border border-slate-700 text-slate-300">
+            ⏱ {formatTime(timeLeft)}
+          </span>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => finishInterview("manual")}
+            className="h-7 text-[10px] border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700"
+          >
+            End Interview
+          </Button>
+        </div>
+      )}
+
       {/* ── Bottom Controls Bar ── */}
-      <footer className="flex h-16 shrink-0 items-center justify-center gap-3 md:gap-5 border-t border-slate-800/80 bg-slate-900/90 backdrop-blur px-4">
+      <footer className={`flex h-16 shrink-0 items-center justify-center gap-3 md:gap-5 border-t border-slate-800/80 bg-slate-900/90 backdrop-blur px-4 ${codingImmersive ? "hidden" : ""}`}>
         {/* Speaker / TTS Toggle */}
         <Button
           variant="ghost"
