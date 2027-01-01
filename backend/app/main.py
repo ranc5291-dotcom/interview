@@ -11,6 +11,8 @@ Run locally from the repository root:
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import platform
 import shutil
 from datetime import datetime, timezone
@@ -30,6 +32,7 @@ from .tts import (
     TTSUnavailableError,
     TTSValidationError,
     synthesize_speech,
+    synthesize_speech_timed,
 )
 
 SERVICE_NAME = "veyrivo-interview-backend"
@@ -198,6 +201,74 @@ async def text_to_speech(request: TTSRequest) -> Response:
             "Cache-Control": "no-store",
             "X-TTS-Engine": "edge-tts",
             "X-TTS-Voice": voice,
+        },
+    )
+
+
+@app.post(
+    "/tts/timed",
+    response_class=Response,
+    responses={
+        200: {
+            "content": {"audio/mpeg": {}},
+            "description": (
+                "MP3 audio plus base64-encoded JSON word timings in X-TTS-Words."
+            ),
+        },
+        422: {"description": "Invalid text or voice parameters."},
+        502: {"description": "Neural voice synthesis failed."},
+        503: {"description": "Neural voice engine unavailable."},
+        504: {"description": "Neural voice synthesis timed out."},
+    },
+)
+async def text_to_speech_timed(request: TTSRequest) -> Response:
+    """Same audio contract as /tts, plus per-word timing marks for lip-sync."""
+    try:
+        text, voice, rate, pitch, volume = tts.validate_request(
+            request.text,
+            request.voice,
+            request.rate,
+            request.pitch,
+            request.volume,
+        )
+    except TTSValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    try:
+        audio, words = await asyncio.wait_for(
+            synthesize_speech_timed(
+                text=text,
+                voice=voice,
+                rate=rate,
+                pitch=pitch,
+                volume=volume,
+            ),
+            timeout=TTS_TIMEOUT_SECONDS,
+        )
+    except TTSUnavailableError as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except asyncio.TimeoutError as exc:
+        raise HTTPException(
+            status_code=504,
+            detail="Neural voice synthesis timed out. Please retry.",
+        ) from exc
+    except Exception as exc:  # pragma: no cover - network/provider failures
+        raise HTTPException(
+            status_code=502,
+            detail=f"Neural voice synthesis failed: {exc}",
+        ) from exc
+
+    encoded_words = base64.b64encode(
+        json.dumps(words, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    ).decode("ascii")
+    return Response(
+        content=audio,
+        media_type="audio/mpeg",
+        headers={
+            "Cache-Control": "no-store",
+            "X-TTS-Engine": "edge-tts",
+            "X-TTS-Voice": voice,
+            "X-TTS-Words": encoded_words,
         },
     )
 
