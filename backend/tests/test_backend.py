@@ -5,6 +5,8 @@ Run from the repository root:
 """
 from __future__ import annotations
 
+import base64
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -225,6 +227,41 @@ class TextToSpeechTests(unittest.TestCase):
             res = client.post("/tts", json={"text": "hello"})
         self.assertEqual(res.status_code, 502)
         self.assertIn("provider down", res.json()["detail"])
+
+    def test_tts_timed_returns_audio_and_word_boundary_header(self) -> None:
+        fake_audio = b"ID3" + b"\x00" * 64
+        fake_words = [
+            {"text": "Hello", "offsetMs": 100.0, "durationMs": 528.8},
+            {"text": "ZenNat", "offsetMs": 640.0, "durationMs": 300.0},
+        ]
+        mock_synth = AsyncMock(return_value=(fake_audio, fake_words))
+        with patch("app.main.synthesize_speech_timed", new=mock_synth):
+            res = client.post("/tts/timed", json={"text": "Hello ZenNat."})
+
+        self.assertEqual(res.status_code, 200)
+        self.assertEqual(res.headers["content-type"], "audio/mpeg")
+        self.assertEqual(res.headers["x-tts-engine"], "edge-tts")
+        self.assertEqual(res.headers["x-tts-voice"], "en-US-AvaNeural")
+        self.assertEqual(res.content, fake_audio)
+        decoded = json.loads(base64.b64decode(res.headers["x-tts-words"]).decode("utf-8"))
+        self.assertEqual(decoded, fake_words)
+        mock_synth.assert_awaited_once_with(
+            text="Hello ZenNat.",
+            voice="en-US-AvaNeural",
+            rate="+4%",
+            pitch="+0Hz",
+            volume="+0%",
+        )
+
+    def test_tts_timed_validates_and_reports_errors(self) -> None:
+        self.assertEqual(client.post("/tts/timed", json={"text": "  "}).status_code, 422)
+        with patch(
+            "app.main.synthesize_speech_timed",
+            new=AsyncMock(side_effect=TTSUnavailableError("edge-tts missing")),
+        ):
+            res = client.post("/tts/timed", json={"text": "hello"})
+        self.assertEqual(res.status_code, 503)
+        self.assertIn("edge-tts missing", res.json()["detail"])
 
 
 if __name__ == "__main__":
