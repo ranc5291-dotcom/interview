@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, use, useEffect, useRef, useCallback } from "react";
+import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
 import { Mic, MicOff, PhoneOff, Code, MessageSquare, Send, Loader2, Volume2, VolumeX, Camera, CameraOff, Square } from "lucide-react";
@@ -126,7 +127,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   // Avatar state: idle | thinking | speaking | listening
   const [avatarState, setAvatarState] = useState<"idle" | "thinking" | "speaking" | "listening">("idle");
 
-  const messagesEndRef = useRef<HTMLDivElement>(null);
+  const messagesContainerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const screenStreamRef = useRef<MediaStream | null>(null);
@@ -150,6 +151,8 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const isLoadingRef = useRef(false);
   const isTtsRef = useRef(true);
   const ttsFallbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const ttsWatchdogRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const speakSessionRef = useRef(0);
   const hasInitializedRef = useRef(false);
   const sendMessageRef = useRef<(overrideText?: string) => Promise<void>>(async () => {});
   const startVoiceRef = useRef<() => Promise<void>>(async () => {});
@@ -218,8 +221,13 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       ? "idle"
       : avatarState;
 
-  // Auto-scroll
-  useEffect(() => { messagesEndRef.current?.scrollIntoView({ behavior: "smooth" }); }, [messages]);
+  // Auto-scroll ONLY the transcript container. scrollIntoView() also scrolled
+  // the outer document, which pushed the header/sidebar down as messages grew.
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, [messages, isLoading]);
 
   // End session cleanly & redirect to report
   const finishInterview = useCallback((reason: "time_up" | "completed" | "manual") => {
@@ -229,9 +237,14 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     isAutoModeRef.current = false;
     setIsAutoMode(false);
     cancelVoiceRef.current();
+    speakSessionRef.current += 1;
     if (ttsFallbackTimerRef.current) {
       clearTimeout(ttsFallbackTimerRef.current);
       ttsFallbackTimerRef.current = null;
+    }
+    if (ttsWatchdogRef.current) {
+      clearTimeout(ttsWatchdogRef.current);
+      ttsWatchdogRef.current = null;
     }
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
@@ -333,9 +346,16 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   const speak = useCallback((text: string, onComplete?: () => void) => {
     const cleanText = formatTextForSpeech(text);
+    const sessionId = ++speakSessionRef.current;
+    const isCurrent = () => speakSessionRef.current === sessionId;
+
     if (ttsFallbackTimerRef.current) {
       clearTimeout(ttsFallbackTimerRef.current);
       ttsFallbackTimerRef.current = null;
+    }
+    if (ttsWatchdogRef.current) {
+      clearTimeout(ttsWatchdogRef.current);
+      ttsWatchdogRef.current = null;
     }
 
     if (!cleanText || !isTtsRef.current || typeof window === "undefined" || !("speechSynthesis" in window)) {
@@ -343,9 +363,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       // natural duration so the avatar visibly presents the answer.
       setAvatarState("speaking");
       const wordCount = cleanText.trim().split(/\s+/).filter(Boolean).length || 1;
-      const estimatedMs = Math.min(14000, Math.max(1600, wordCount * 240));
+      const estimatedMs = Math.min(9000, Math.max(1200, wordCount * 220));
       ttsFallbackTimerRef.current = setTimeout(() => {
         ttsFallbackTimerRef.current = null;
+        if (!isCurrent()) return;
         setAvatarState("idle");
         if (onComplete) {
           onComplete();
@@ -360,15 +381,28 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
     // Animate immediately (don't wait for the async utterance.onstart event)
     setAvatarState("speaking");
-    window.speechSynthesis.cancel();
+    isAiSpeakingRef.current = true;
+    const synth = window.speechSynthesis;
+    synth.cancel();
     // Stop recording while AI speaks to avoid echo feedback
     cancelVoiceRef.current();
 
-    const chunks = splitTextIntoSpeechChunks(cleanText, 220);
-    const preferredVoice = pickBestEnglishVoice(window.speechSynthesis.getVoices());
+    const preferredVoice = pickBestEnglishVoice(synth.getVoices());
+    const chunks = splitTextIntoSpeechChunks(cleanText, 210);
     let chunkIndex = 0;
+    let done = false;
+
+    const clearWatchdog = () => {
+      if (ttsWatchdogRef.current) {
+        clearTimeout(ttsWatchdogRef.current);
+        ttsWatchdogRef.current = null;
+      }
+    };
 
     const handleAllDone = () => {
+      if (!isCurrent() || done) return;
+      done = true;
+      clearWatchdog();
       isAiSpeakingRef.current = false;
       setAvatarState("idle");
 
@@ -384,28 +418,49 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           if (isAutoModeRef.current && !isLoadingRef.current && !isAiSpeakingRef.current) {
             void startVoiceRef.current();
           }
-        }, 400);
+        }, 350);
       }
     };
 
     const speakNextChunk = () => {
+      if (!isCurrent() || done) return;
       if (!isTtsRef.current || chunkIndex >= chunks.length) {
         handleAllDone();
         return;
       }
 
-      const utterance = new SpeechSynthesisUtterance(chunks[chunkIndex]);
-      utterance.lang = "en-US";
-      utterance.rate = 0.96; // Slightly measured pace for clear spelling & technical terms
+      const chunk = chunks[chunkIndex];
+      const utterance = new SpeechSynthesisUtterance(chunk);
+      utterance.lang = preferredVoice?.lang || "en-US";
+      utterance.rate = 0.98; // Slightly measured pace for clear spelling & technical terms
       utterance.pitch = 1.0;
+      utterance.volume = 1.0;
       if (preferredVoice) utterance.voice = preferredVoice;
 
+      // Safety net: some browsers occasionally never fire onend. Reset the UI
+      // and re-arm the mic after a generous estimate so the loop never freezes.
+      clearWatchdog();
+      const estimateMs = Math.min(30000, Math.max(7000, chunk.length * 110 + 4500));
+      ttsWatchdogRef.current = setTimeout(() => {
+        ttsWatchdogRef.current = null;
+        if (!isCurrent() || done) return;
+        try {
+          synth.cancel();
+        } catch {
+          // ignore
+        }
+        handleAllDone();
+      }, estimateMs);
+
       utterance.onstart = () => {
+        if (!isCurrent() || done) return;
         isAiSpeakingRef.current = true;
         setAvatarState("speaking");
       };
 
       utterance.onend = () => {
+        if (!isCurrent() || done) return;
+        clearWatchdog();
         chunkIndex += 1;
         if (chunkIndex < chunks.length) {
           speakNextChunk();
@@ -415,13 +470,28 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       };
 
       utterance.onerror = () => {
-        handleAllDone();
+        if (!isCurrent() || done) return;
+        clearWatchdog();
+        chunkIndex += 1;
+        if (!isTtsRef.current || chunkIndex >= chunks.length) {
+          handleAllDone();
+          return;
+        }
+        speakNextChunk();
       };
 
-      window.speechSynthesis.speak(utterance);
+      try {
+        if (synth.paused) synth.resume();
+        synth.speak(utterance);
+      } catch {
+        handleAllDone();
+      }
     };
 
-    speakNextChunk();
+    // Slight defer avoids a Chromium quirk where speak() right after cancel() is dropped.
+    setTimeout(() => {
+      if (isCurrent()) speakNextChunk();
+    }, 40);
   }, []);
 
   // --- Send Message (always reads fresh interviewStateRef!) ---
@@ -448,6 +518,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     setAvatarState("thinking");
 
     // Cancel speech and stop active listening during API call
+    speakSessionRef.current += 1;
     if (typeof window !== "undefined" && "speechSynthesis" in window) {
       window.speechSynthesis.cancel();
     }
@@ -455,12 +526,18 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       clearTimeout(ttsFallbackTimerRef.current);
       ttsFallbackTimerRef.current = null;
     }
+    if (ttsWatchdogRef.current) {
+      clearTimeout(ttsWatchdogRef.current);
+      ttsWatchdogRef.current = null;
+    }
     isAiSpeakingRef.current = false;
     cancelVoiceRef.current();
 
     setMessages(prev => [...prev, { role: "user", content }]);
 
     let aiReplySpoken = false;
+    const controller = new AbortController();
+    const requestTimeout = setTimeout(() => controller.abort(), 40_000);
     try {
       const res = await fetch("/api/interview/chat", {
         method: "POST",
@@ -471,6 +548,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           screenContext: screenContextRef.current ?? undefined,
           remainingSeconds: timeLeftRef.current,
         }),
+        signal: controller.signal,
       });
 
       const data = await res.json().catch(() => ({}));
@@ -512,9 +590,23 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       }
     } catch (err) {
       console.error("Chat send error:", err);
-      setChatError("Network error while contacting the AI interviewer.");
-      setMessages(prev => [...prev, { role: "ai", content: "I had a brief connection issue. Could you resend your last message?" }]);
+      const timedOut = err instanceof Error && err.name === "AbortError";
+      setChatError(
+        timedOut
+          ? "The AI interviewer took too long to respond. Please resend your answer."
+          : "Network error while contacting the AI interviewer."
+      );
+      setMessages(prev => [
+        ...prev,
+        {
+          role: "ai",
+          content: timedOut
+            ? "Sorry, that took longer than expected. Could you resend your last message?"
+            : "I had a brief connection issue. Could you resend your last message?",
+        },
+      ]);
     } finally {
+      clearTimeout(requestTimeout);
       if (!aiReplySpoken) {
         isLoadingRef.current = false;
         setIsLoading(false);
@@ -698,9 +790,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       setAvatarState("thinking");
 
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        window.speechSynthesis.getVoices();
         window.speechSynthesis.onvoiceschanged = () => window.speechSynthesis.getVoices();
       }
 
+      const controller = new AbortController();
+      const requestTimeout = setTimeout(() => controller.abort(), 30_000);
       try {
         const stored = sessionStorage.getItem(`interview_config_${id}`);
         const config = stored ? JSON.parse(stored) : {};
@@ -719,6 +814,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
             jobDescription: config.jobDescription,
             focusSections: config.focusSections,
           }),
+          signal: controller.signal,
         });
 
         const data = await res.json();
@@ -738,14 +834,20 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           }
           setMessages([{ role: "ai", content: data.greeting }]);
           setPhase(data.state?.phase || "introduction");
-          setTimeout(() => speak(data.greeting), 500);
+          speak(data.greeting);
         } else {
           throw new Error(data.error || "No greeting received");
         }
       } catch (err) {
         console.error("Init error:", err);
-        setChatError("Could not initialize AI interviewer session. Please refresh and try again.");
+        const timedOut = err instanceof Error && err.name === "AbortError";
+        setChatError(
+          timedOut
+            ? "The AI interviewer took too long to start. Please refresh and try again."
+            : "Could not initialize AI interviewer session. Please refresh and try again."
+        );
       } finally {
+        clearTimeout(requestTimeout);
         setIsInitializing(false);
         setAvatarState("idle");
       }
@@ -756,6 +858,9 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   useEffect(() => {
     return () => {
+      speakSessionRef.current += 1;
+      if (ttsFallbackTimerRef.current) clearTimeout(ttsFallbackTimerRef.current);
+      if (ttsWatchdogRef.current) clearTimeout(ttsWatchdogRef.current);
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         window.speechSynthesis.cancel();
       }
@@ -930,7 +1035,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   };
 
   return (
-    <div className="flex h-screen w-full flex-col bg-slate-950 text-slate-100 overflow-hidden select-none">
+    <div className="fixed inset-0 z-10 flex h-dvh max-h-dvh w-full flex-col bg-slate-950 text-slate-100 overflow-hidden select-none">
       <InterviewStartupDialog
         open={showStartupDialog}
         onBegin={beginInterviewSession}
@@ -993,10 +1098,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       )}
 
       {/* ── Main Interview Body ── */}
-      <main className="flex flex-1 overflow-hidden">
+      <main className="flex flex-1 min-h-0 overflow-hidden">
 
         {/* ─── Left Panel: AI Interviewer Video Avatar ─── */}
-        <div className="hidden lg:flex w-72 xl:w-80 flex-col items-center justify-between bg-slate-900/40 border-r border-slate-800/80 p-5 shrink-0">
+        <div className="hidden lg:flex w-72 xl:w-80 flex-col items-center gap-4 bg-slate-900/40 border-r border-slate-800/80 p-5 shrink-0 overflow-y-auto min-h-0">
           <div className="w-full flex flex-col items-center">
             <div className="w-full text-center pb-3 border-b border-slate-800/60 mb-4">
               <span className="text-xs font-medium text-slate-400 uppercase tracking-wider">AI Interviewer</span>
@@ -1062,7 +1167,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         </div>
 
         {/* ─── Center Panel: Conversation or Code Editor ─── */}
-        <div className="flex flex-1 flex-col min-w-0 bg-slate-950">
+        <div className="flex flex-1 flex-col min-w-0 min-h-0 bg-slate-950">
 
           {/* View Tab Bar */}
           <div className="flex h-11 shrink-0 items-center justify-between border-b border-slate-800/80 px-3 bg-slate-900/50">
@@ -1098,7 +1203,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           {view === "chat" ? (
             <>
               {/* Message Transcript */}
-              <div className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col gap-4">
+              <div
+                ref={messagesContainerRef}
+                className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-4 md:p-6 flex flex-col gap-4"
+              >
                 {isInitializing ? (
                   <div className="flex-1 flex flex-col items-center justify-center gap-3 text-slate-500 my-auto">
                     <Loader2 className="h-8 w-8 animate-spin text-blue-500" />
@@ -1108,10 +1216,19 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                 ) : (
                   messages.map((msg, i) => (
                     <div key={i} className={`flex gap-3 ${msg.role === "user" ? "flex-row-reverse" : ""}`}>
-                      <div className={`h-8 w-8 shrink-0 rounded-full flex items-center justify-center text-xs font-semibold
-                        ${msg.role === "ai" ? "bg-blue-600/20 text-blue-400 border border-blue-500/30" : "bg-slate-700 text-slate-200"}`}>
-                        {msg.role === "ai" ? "AI" : "You"}
-                      </div>
+                      {msg.role === "ai" ? (
+                        <Image
+                          src="/interviewer-sarah.jpg"
+                          alt="Sarah Jenkins"
+                          width={32}
+                          height={32}
+                          className="h-8 w-8 shrink-0 rounded-full object-cover object-[52%_32%] border border-blue-500/40 ring-2 ring-blue-500/15"
+                        />
+                      ) : (
+                        <div className="h-8 w-8 shrink-0 rounded-full flex items-center justify-center text-xs font-semibold bg-slate-700 text-slate-200">
+                          You
+                        </div>
+                      )}
                       <div className={`max-w-[82%] px-4 py-3 rounded-2xl text-sm leading-relaxed shadow-md
                         ${msg.role === "ai"
                           ? "bg-slate-900 border border-slate-800 text-slate-200 rounded-tl-sm"
@@ -1133,16 +1250,19 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
                 {isLoading && (
                   <div className="flex gap-3">
-                    <div className="h-8 w-8 shrink-0 rounded-full bg-blue-600/20 text-blue-400 border border-blue-500/30 flex items-center justify-center text-xs">
-                      AI
-                    </div>
+                    <Image
+                      src="/interviewer-sarah.jpg"
+                      alt="Sarah Jenkins"
+                      width={32}
+                      height={32}
+                      className="h-8 w-8 shrink-0 rounded-full object-cover object-[52%_32%] border border-blue-500/40 ring-2 ring-blue-500/15"
+                    />
                     <div className="bg-slate-900 border border-slate-800 rounded-2xl rounded-tl-sm px-4 py-3 flex items-center gap-2 text-slate-400 text-sm">
                       <Loader2 className="h-4 w-4 animate-spin text-blue-400" />
                       <span className="text-xs font-medium">Interviewer is thinking...</span>
                     </div>
                   </div>
                 )}
-                <div ref={messagesEndRef} />
               </div>
 
               {/* Chat Input & Voice Turn Bar */}
@@ -1291,7 +1411,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         </div>
 
         {/* ─── Right Panel: Candidate Camera Feed ─── */}
-        <div className="hidden md:flex w-64 xl:w-72 flex-col bg-slate-900/40 border-l border-slate-800/80 shrink-0">
+        <div className="hidden md:flex w-64 xl:w-72 flex-col bg-slate-900/40 border-l border-slate-800/80 shrink-0 min-h-0 overflow-y-auto">
           <div className="p-4 border-b border-slate-800/60 bg-slate-900/80">
             <div className="relative aspect-video rounded-xl overflow-hidden bg-black/90 border border-slate-800 shadow-inner flex items-center justify-center">
               {isCameraOn ? (
@@ -1347,7 +1467,21 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           className={`h-10 w-10 rounded-full border border-slate-700/80 ${isTtsEnabled ? "bg-slate-800 text-blue-400" : "text-slate-500 hover:text-slate-300"}`}
           onClick={() => {
             setIsTtsEnabled(v => !v);
-            if (isTtsEnabled && typeof window !== "undefined") window.speechSynthesis?.cancel();
+            if (isTtsEnabled && typeof window !== "undefined") {
+              // Muting: invalidate current utterance callbacks and stop immediately.
+              speakSessionRef.current += 1;
+              if (ttsFallbackTimerRef.current) {
+                clearTimeout(ttsFallbackTimerRef.current);
+                ttsFallbackTimerRef.current = null;
+              }
+              if (ttsWatchdogRef.current) {
+                clearTimeout(ttsWatchdogRef.current);
+                ttsWatchdogRef.current = null;
+              }
+              isAiSpeakingRef.current = false;
+              setAvatarState("idle");
+              window.speechSynthesis?.cancel();
+            }
           }}
           title={isTtsEnabled ? "Mute AI voice" : "Unmute AI voice"}
         >
