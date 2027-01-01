@@ -4,11 +4,11 @@ import { useState, use, useEffect, useRef, useCallback } from "react";
 import Image from "next/image";
 import { useRouter } from "next/navigation";
 import { Button } from "@/components/ui/button";
-import { Mic, MicOff, PhoneOff, Code, MessageSquare, Send, Loader2, Volume2, VolumeX, Camera, CameraOff, Square } from "lucide-react";
-import type { InterviewState, AnswerEvaluation } from "@/lib/interview/engine";
-import { getActiveQuestion, getStarterTemplateForLanguage, type PlannedQuestion } from "@/lib/interview/question-bank";
+import { Mic, MicOff, PhoneOff, Code, MessageSquare, Send, Loader2, Volume2, VolumeX, Camera, CameraOff, Square, Maximize2, Minimize2 } from "lucide-react";
+import type { InterviewState, AnswerEvaluation, CodeContextInput } from "@/lib/interview/engine";
+import { getActiveQuestion, getStarterTemplateForLanguage, formatCodingDisplayTextForLanguage, sectionForCodingLanguage, type PlannedQuestion } from "@/lib/interview/question-bank";
 import { formatTextForSpeech, splitTextIntoSpeechChunks, pickBestEnglishVoice } from "@/lib/interview/speech-pronunciation";
-import { CodeEditorPanel } from "@/components/interview/CodeEditorPanel";
+import { CodeEditorPanel, type ExecutionMeta } from "@/components/interview/CodeEditorPanel";
 import { QuestionPanel } from "@/components/interview/QuestionPanel";
 import { StageStepper } from "@/components/interview/StageStepper";
 import { InterviewAvatar } from "@/components/interview/InterviewAvatar";
@@ -124,7 +124,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const [codeOutput, setCodeOutput] = useState("> Press 'Run Code' to execute your solution...");
   const [codeStatus, setCodeStatus] = useState<"idle" | "success" | "error">("idle");
   const [sqlTableData, setSqlTableData] = useState<{ columns: string[]; values: unknown[][]; rowCount: number } | null>(null);
+  const [executionMeta, setExecutionMeta] = useState<ExecutionMeta>(null);
   const [showFloatingAvatar, setShowFloatingAvatar] = useState(true);
+  const [isFullscreen, setIsFullscreen] = useState(false);
+  const [fullscreenNotice, setFullscreenNotice] = useState<string | null>(null);
 
   // Avatar state: idle | thinking | speaking | listening
   const [avatarState, setAvatarState] = useState<"idle" | "thinking" | "speaking" | "listening">("idle");
@@ -146,6 +149,9 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const interviewStateRef = useRef<InterviewState | null>(null);
   const inputValueRef = useRef("");
   const selectedLanguageRef = useRef("javascript");
+  const codeContentRef = useRef(DEFAULT_CODE_BY_LANG.javascript);
+  const codeStatusRef = useRef<"idle" | "success" | "error">("idle");
+  const codeOutputRef = useRef("> Press 'Run Code' to execute your solution...");
   const timeLeftRef = useRef(30 * 60);
   const hasEndedRef = useRef(false);
   const isAutoModeRef = useRef(true);
@@ -158,17 +164,63 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   const audioUrlRef = useRef<string | null>(null);
   const speakSessionRef = useRef(0);
   const hasInitializedRef = useRef(false);
-  const sendMessageRef = useRef<(overrideText?: string) => Promise<void>>(async () => {});
+  const sendMessageRef = useRef<
+    (overrideText?: string, options?: { codeContext?: CodeContextInput }) => Promise<void>
+  >(async () => {});
   const startVoiceRef = useRef<() => Promise<void>>(async () => {});
   const cancelVoiceRef = useRef<() => void>(() => {});
 
   useEffect(() => { interviewStateRef.current = interviewState; }, [interviewState]);
   useEffect(() => { inputValueRef.current = inputValue; }, [inputValue]);
   useEffect(() => { selectedLanguageRef.current = selectedLanguage; }, [selectedLanguage]);
+  useEffect(() => { codeContentRef.current = codeContent; }, [codeContent]);
+  useEffect(() => { codeStatusRef.current = codeStatus; }, [codeStatus]);
+  useEffect(() => { codeOutputRef.current = codeOutput; }, [codeOutput]);
   useEffect(() => { timeLeftRef.current = timeLeft; }, [timeLeft]);
   useEffect(() => { isTtsRef.current = isTtsEnabled; }, [isTtsEnabled]);
   useEffect(() => { isLoadingRef.current = isLoading; }, [isLoading]);
   useEffect(() => { isAutoModeRef.current = isAutoMode; }, [isAutoMode]);
+
+  // ── Fullscreen interview room ──
+  useEffect(() => {
+    const syncFullscreen = () => {
+      const active = Boolean(document.fullscreenElement);
+      setIsFullscreen(active);
+      if (active) setFullscreenNotice(null);
+    };
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    syncFullscreen();
+    return () => document.removeEventListener("fullscreenchange", syncFullscreen);
+  }, []);
+
+  const enterInterviewFullscreen = useCallback(async () => {
+    try {
+      const root = document.documentElement;
+      if (!document.fullscreenElement && root.requestFullscreen) {
+        await root.requestFullscreen();
+      }
+    } catch {
+      setFullscreenNotice(
+        "Fullscreen was blocked by your browser. Click the Fullscreen button in the top bar to enter fullscreen."
+      );
+    }
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+      } else if (document.documentElement.requestFullscreen) {
+        await document.documentElement.requestFullscreen();
+      } else {
+        setFullscreenNotice("Fullscreen is not supported by this browser.");
+      }
+    } catch {
+      setFullscreenNotice(
+        "Fullscreen was blocked by your browser. Press F11 or click Fullscreen again."
+      );
+    }
+  }, []);
 
   // Stops any neural audio currently playing from the FastAPI voice backend.
   const stopNeuralAudio = useCallback(() => {
@@ -283,6 +335,9 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     stopNeuralAudio();
     streamRef.current?.getTracks().forEach(t => t.stop());
     screenStreamRef.current?.getTracks().forEach(t => t.stop());
+    if (typeof document !== "undefined" && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => undefined);
+    }
 
     const latestState = interviewStateRef.current;
     if (reason === "time_up" && latestState) {
@@ -658,7 +713,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   // --- Send Message (always reads fresh interviewStateRef!) ---
 
-  const sendMessage = useCallback(async (overrideText?: string) => {
+  const sendMessage = useCallback(async (overrideText?: string, options?: { codeContext?: CodeContextInput }) => {
     if (hasEndedRef.current || timeLeftRef.current <= 0) {
       finishInterview("time_up");
       return;
@@ -701,6 +756,28 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     let aiReplySpoken = false;
     const controller = new AbortController();
     const requestTimeout = setTimeout(() => controller.abort(), 40_000);
+    // Attach the candidate's current code workspace during the coding stage so
+    // the interviewer always grades and asks about the actual program on screen.
+    const activeContextQuestion = getActiveQuestion(
+      currentState.questionPlan,
+      currentState.currentQuestionIndex
+    );
+    const inCodingStage =
+      currentState.phase === "coding" ||
+      activeContextQuestion?.type === "coding" ||
+      activeContextQuestion?.type === "sql";
+    const autoCodeContext: CodeContextInput | undefined =
+      options?.codeContext ??
+      (inCodingStage && codeContentRef.current.trim()
+        ? {
+            questionId: activeContextQuestion?.id,
+            language: selectedLanguageRef.current,
+            code: codeContentRef.current,
+            output: codeOutputRef.current.slice(0, 1500),
+            status: codeStatusRef.current === "idle" ? "not run" : codeStatusRef.current,
+            submitted: false,
+          }
+        : undefined);
     try {
       const res = await fetch("/api/interview/chat", {
         method: "POST",
@@ -710,6 +787,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           state: currentState,
           screenContext: screenContextRef.current ?? undefined,
           remainingSeconds: timeLeftRef.current,
+          codeContext: autoCodeContext,
         }),
         signal: controller.signal,
       });
@@ -817,8 +895,10 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   // --- Initial Interview Startup ---
 
-  // Load language-matched starter code when active question index changes
-  // In Resume-Based mode, honor each coding question's specific resume language (e.g. python, sql, javascript)
+  // Load the starter template once when a new coding question becomes active.
+  // Chat turns return a fresh questionPlan object, so we key on the question id
+  // to avoid wiping the candidate's typed code after every interviewer reply.
+  const loadedStarterKeyRef = useRef<string>("");
   useEffect(() => {
     if (!interviewState?.questionPlan?.length) return;
     const q = getActiveQuestion(
@@ -826,13 +906,17 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       interviewState.currentQuestionIndex
     );
     if (!q) return;
+    if (q.type !== "coding" && q.type !== "sql") return;
 
-    const isResume = interviewState.config?.mode === "resume";
-    const qLang = q.language && DEFAULT_CODE_BY_LANG[q.language.toLowerCase()] ? q.language.toLowerCase() : "";
+    const questionKey = `${q.id}:${interviewState.currentQuestionIndex}`;
+    if (loadedStarterKeyRef.current === questionKey) return;
+    loadedStarterKeyRef.current = questionKey;
+
+    const qLang = q.language ? String(q.language).toLowerCase() : "";
     const targetLang =
       q.type === "sql"
         ? "sql"
-        : isResume && q.type === "coding" && qLang
+        : DEFAULT_CODE_BY_LANG[qLang]
           ? qLang
           : selectedLanguageRef.current;
 
@@ -840,14 +924,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
       selectedLanguageRef.current = targetLang;
       setSelectedLanguage(targetLang);
     }
-    if (q.type === "coding" || q.type === "sql") {
-      setCodeContent(getStarterTemplateForLanguage(q, targetLang));
-    }
-  }, [
-    interviewState?.currentQuestionIndex,
-    interviewState?.questionPlan,
-    interviewState?.config?.mode,
-  ]);
+    setCodeContent(getStarterTemplateForLanguage(q, targetLang));
+    setCodeStatus("idle");
+    setCodeOutput(`> Press 'Run Code' to execute your ${targetLang} solution...`);
+    setExecutionMeta(null);
+    setSqlTableData(null);
+  }, [interviewState?.currentQuestionIndex, interviewState?.questionPlan]);
 
   const captureScreenFrame = useCallback(async (): Promise<string | null> => {
     const video = screenVideoRef.current;
@@ -928,6 +1010,8 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
   }, [captureScreenFrame, interviewConfig.topic, interviewState, speak]);
 
   const beginInterviewSession = useCallback(async () => {
+    // Must be triggered from the Start button click to satisfy browser user-gesture rules.
+    void enterInterviewFullscreen();
     setShowStartupDialog(false);
     setSessionReady(true);
     if (!isCameraOn) {
@@ -943,7 +1027,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         setCameraError("Camera access denied — you can still continue with mic and chat.");
       }
     }
-  }, [isCameraOn]);
+  }, [isCameraOn, enterInterviewFullscreen]);
 
   useEffect(() => {
     if (!sessionReady || hasInitializedRef.current) return;
@@ -1087,9 +1171,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
 
   const runCode = async () => {
     if (!codeContent.trim()) return;
+    const requestedLanguage = selectedLanguage;
     setIsCodeRunning(true);
     setCodeStatus("idle");
-    setCodeOutput("> Compiling and executing in sandbox...");
+    setCodeOutput(`> Compiling and executing ${requestedLanguage} in sandbox...`);
+    setExecutionMeta(null);
+    setSqlTableData(null);
 
     try {
       const res = await fetch("/api/code/run", {
@@ -1097,12 +1184,27 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           code: codeContent,
-          language: selectedLanguage,
+          language: requestedLanguage,
         }),
       });
 
-      const data = await res.json();
-      if (data.isError) {
+      const data = await res.json().catch(() => ({}));
+      if (data.language && data.language !== requestedLanguage) {
+        setCodeStatus("error");
+        setCodeOutput(
+          `> Language mismatch: requested ${requestedLanguage} but the runner executed ${data.language}. Nothing was faked — please run again.`
+        );
+        return;
+      }
+      setExecutionMeta({
+        language: data.language ?? requestedLanguage,
+        runtime: data.runtime,
+        exitCode: typeof data.exitCode === "number" ? data.exitCode : data.exitCode === null ? null : undefined,
+        timedOut: Boolean(data.timedOut),
+        durationMs: typeof data.durationMs === "number" ? data.durationMs : undefined,
+        executionMode: data.executionMode,
+      });
+      if (!res.ok || data.isError) {
         setCodeStatus("error");
         setCodeOutput(data.output || "Execution failed with error.");
         setSqlTableData(null);
@@ -1124,23 +1226,60 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     }
   };
 
-  // Handle language switch (keeps state & AI interviewer in sync with candidate's choice!)
+  // Handle language switch: editor, starter template, question text, label and
+  // execution engine all move together to the newly selected language.
   const handleLanguageChange = (lang: string) => {
-    setSelectedLanguage(lang);
     const activeQ = interviewStateRef.current
       ? getActiveQuestion(interviewStateRef.current.questionPlan, interviewStateRef.current.currentQuestionIndex)
       : null;
-    if (activeQ) {
-      setCodeContent(getStarterTemplateForLanguage(activeQ, lang));
+    // SQL questions are fixed to SQL.
+    if (activeQ?.type === "sql" && lang !== "sql") return;
+
+    selectedLanguageRef.current = lang;
+    setSelectedLanguage(lang);
+    setCodeStatus("idle");
+    setCodeOutput(`> Press 'Run Code' to execute your ${lang} solution...`);
+    setExecutionMeta(null);
+    setSqlTableData(null);
+
+    if (activeQ && (activeQ.type === "coding" || activeQ.type === "sql")) {
+      const updatedQuestion: PlannedQuestion =
+        activeQ.type === "sql"
+          ? {
+              ...activeQ,
+              displayText: formatCodingDisplayTextForLanguage(activeQ.displayText || activeQ.prompt, "sql"),
+            }
+          : {
+              ...activeQ,
+              language: lang,
+              section: sectionForCodingLanguage(lang),
+              starterCode: getStarterTemplateForLanguage(
+                { ...activeQ, starterCode: undefined, language: lang },
+                lang
+              ),
+              displayText: formatCodingDisplayTextForLanguage(activeQ.displayText || activeQ.prompt, lang),
+            };
+      setCodeContent(
+        updatedQuestion.starterCode ||
+          getStarterTemplateForLanguage(updatedQuestion, lang) ||
+          DEFAULT_CODE_BY_LANG[lang] ||
+          ""
+      );
+      setInterviewState((prev) => {
+        if (!prev) return null;
+        const updated = {
+          ...prev,
+          config: { ...prev.config, programmingLanguage: lang },
+          questionPlan: prev.questionPlan.map((q, idx) =>
+            idx === prev.currentQuestionIndex ? updatedQuestion : q
+          ),
+        };
+        interviewStateRef.current = updated;
+        return updated;
+      });
     } else if (DEFAULT_CODE_BY_LANG[lang]) {
       setCodeContent(DEFAULT_CODE_BY_LANG[lang]);
     }
-    setInterviewState((prev) => {
-      if (!prev) return null;
-      const updated = { ...prev, config: { ...prev.config, programmingLanguage: lang } };
-      interviewStateRef.current = updated;
-      return updated;
-    });
   };
 
   // Reset code to current question starter template in the selected language
@@ -1148,11 +1287,15 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     const activeQ = interviewState
       ? getActiveQuestion(interviewState.questionPlan, interviewState.currentQuestionIndex)
       : null;
-    if (activeQ) {
-      setCodeContent(getStarterTemplateForLanguage(activeQ, selectedLanguage));
-    } else if (DEFAULT_CODE_BY_LANG[selectedLanguage]) {
-      setCodeContent(DEFAULT_CODE_BY_LANG[selectedLanguage]);
-    }
+    setCodeContent(
+      activeQ
+        ? getStarterTemplateForLanguage(activeQ, selectedLanguage)
+        : DEFAULT_CODE_BY_LANG[selectedLanguage] || ""
+    );
+    setCodeStatus("idle");
+    setCodeOutput(`> Press 'Run Code' to execute your ${selectedLanguage} solution...`);
+    setExecutionMeta(null);
+    setSqlTableData(null);
   };
 
   // Select a question from the roadmap. Only the currently active coding
@@ -1164,6 +1307,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     if (q.type !== "coding" && q.type !== "sql") return;
     const targetLang = q.type === "sql" ? "sql" : selectedLanguage;
     if (q.type === "sql" && selectedLanguage !== "sql") {
+      selectedLanguageRef.current = "sql";
       setSelectedLanguage("sql");
     }
     setCodeContent(getStarterTemplateForLanguage(q, targetLang));
@@ -1183,8 +1327,18 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
     const currentQ = interviewState.questionPlan[interviewState.currentQuestionIndex];
     if (!currentQ) return;
 
-    const msg = `I have finished coding and verified my solution for "${currentQ.title}":\n\n\`\`\`${selectedLanguage}\n${codeContent}\n\`\`\`\n\nExecution Status: ${codeStatus}\nOutput:\n${codeOutput}\n\nPlease evaluate my code correctness, time complexity, and edge cases.`;
-    sendMessage(msg);
+    const statusText = codeStatus === "idle" ? "not run yet" : codeStatus;
+    const msg = `I have finished coding my solution for "${currentQ.title}" in ${selectedLanguage}. Please review my code, run result and complexity, and ask me about my implementation.\n\nExecution Status: ${statusText}\nOutput:\n${codeOutput}`;
+    sendMessage(msg, {
+      codeContext: {
+        questionId: currentQ.id,
+        language: selectedLanguage,
+        code: codeContent,
+        output: codeOutput,
+        status: statusText,
+        submitted: true,
+      },
+    });
   };
 
   // Ask AI interviewer for hint
@@ -1249,17 +1403,49 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
           </span>
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3">
           <div className="flex items-center gap-2">
             {!isResumeMode && (
               <span className="text-xs font-medium text-slate-400 capitalize hidden sm:inline-block">{difficultyLabel}</span>
             )}
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={toggleFullscreen}
+              className="h-8 text-[11px] border-slate-700 bg-slate-800/80 text-slate-200 hover:bg-slate-700 gap-1.5"
+              title={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
+            >
+              {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
+              <span className="hidden sm:inline">{isFullscreen ? "Exit Fullscreen" : "Fullscreen"}</span>
+            </Button>
             <span className={`text-xs md:text-sm font-mono font-bold px-2.5 py-1 rounded-md bg-slate-800/80 border border-slate-700 ${timeLeft <= 60 ? "text-red-400 animate-pulse border-red-700 bg-red-950/40" : timeLeft <= 180 ? "text-amber-300 border-amber-700 bg-amber-950/30" : "text-slate-300"}`}>
               ⏱ {formatTime(timeLeft)}
             </span>
           </div>
         </div>
       </header>
+
+      {fullscreenNotice && (
+        <div className="flex items-center justify-between gap-3 px-4 py-1.5 text-xs bg-amber-950/60 border-b border-amber-700/60 text-amber-200 shrink-0">
+          <span>{fullscreenNotice}</span>
+          <div className="flex items-center gap-2 shrink-0">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={toggleFullscreen}
+              className="h-6 text-[11px] border-amber-500/60 bg-amber-950/40 text-amber-200 hover:bg-amber-900/50"
+            >
+              <Maximize2 className="h-3 w-3 mr-1" /> Enter Fullscreen
+            </Button>
+            <button
+              onClick={() => setFullscreenNotice(null)}
+              className="text-amber-300/80 hover:text-amber-100 text-[11px]"
+            >
+              Dismiss
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* ── Fixed 5-Stage Progress Stepper ── */}
       {sessionReady && <StageStepper phase={phase} />}
@@ -1589,6 +1775,7 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
                 isRunning={isCodeRunning}
                 output={codeOutput}
                 codeStatus={codeStatus}
+                executionMeta={executionMeta}
                 tableData={sqlTableData}
                 screenShareActive={screenShareActive}
                 onStartScreenShare={startScreenShare}
@@ -1604,12 +1791,12 @@ export default function InterviewRoomPage({ params }: { params: Promise<{ id: st
               {/* Floating Mini AI Avatar Clone in code mode */}
               {showFloatingAvatar && (
                 <div className="absolute top-12 right-4 z-20 pointer-events-auto">
-                  <div className="p-2 rounded-2xl bg-slate-950/90 backdrop-blur border border-slate-800 shadow-2xl flex flex-col items-center">
+                  <div className="p-2 rounded-2xl bg-[#1d1610]/95 backdrop-blur border border-[#5b4128] shadow-2xl shadow-black/50 flex flex-col items-center">
                     <div className="flex items-center justify-between w-full px-1 mb-1">
-                      <span className="text-[10px] font-bold text-slate-400">AI INTERVIEWER</span>
+                      <span className="text-[10px] font-bold text-amber-200/80">AI INTERVIEWER</span>
                       <button
                         onClick={() => setShowFloatingAvatar(false)}
-                        className="text-[10px] text-slate-500 hover:text-slate-300 ml-2"
+                        className="text-[10px] text-amber-200/50 hover:text-amber-100 ml-2"
                         title="Minimize floating avatar"
                       >
                         ✕
