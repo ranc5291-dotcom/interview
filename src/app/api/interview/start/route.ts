@@ -20,8 +20,23 @@ export async function POST(request: NextRequest) {
     const hasResume = Boolean(
       config.structuredResume || (config.resumeText && config.resumeText.trim().length > 40)
     );
+    const jobDescription = typeof config.jobDescription === 'string' ? config.jobDescription.trim() : '';
+    const hasJobDescription = jobDescription.length >= 20;
     const isResumeMode =
       config.mode === 'resume' || config.topic.toLowerCase().includes('resume');
+
+    if (isResumeMode && !hasResume) {
+      return NextResponse.json(
+        { error: 'Resume-based interviews require an uploaded or pasted resume.' },
+        { status: 400 }
+      );
+    }
+    if (isResumeMode && !hasJobDescription) {
+      return NextResponse.json(
+        { error: 'Resume-based interviews require a pasted job description.' },
+        { status: 400 }
+      );
+    }
 
     // Auto-detect coding language from resume skills when in Resume-Based mode (or when no language was explicitly chosen)
     const effectiveLanguage =
@@ -37,15 +52,16 @@ export async function POST(request: NextRequest) {
       programmingLanguage: effectiveLanguage,
       resumeText: config.resumeText,
       structuredResume: config.structuredResume ?? null,
-      jobDescription: config.jobDescription,
+      jobDescription: jobDescription || undefined,
       focusAreas: config.focusAreas,
       focusSections: config.focusSections,
     };
 
     const state = createInterviewState(fullConfig);
 
-    // When a resume is provided, generate a tailored question plan grounded strictly in the resume
-    if (hasResume && (isResumeMode || fullConfig.mode === 'full')) {
+    // When a resume (and/or job description) is provided, generate a tailored
+    // question plan grounded strictly in the resume + JD.
+    if (hasResume && (isResumeMode || fullConfig.mode === 'full' || hasJobDescription)) {
       const resumePlan = await generateResumeQuestionPlan(groqProvider, fullConfig);
       if (resumePlan.length > 0) {
         state.questionPlan = resumePlan;
