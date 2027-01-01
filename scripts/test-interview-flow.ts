@@ -1149,6 +1149,35 @@ async function runFlowTests() {
     assert.equal(res.updatedState.phase, 'introduction');
     assert.ok(res.aiResponse.length > 0, 'fallback response must be spoken');
   });
+
+  await test('evaluator accepts descriptive or numeric-string scores without defaulting to 5', async () => {
+    const provider = new MockProvider();
+    const state = await advanceToStage(provider, baseConfig({ durationMinutes: 15 }), 'technical');
+    provider.evalQueue.push(
+      JSON.stringify({
+        accuracy: 'partial',
+        relevance: 'high',
+        completeness: '7/10',
+        communication: 'good',
+        strengths: ['Named the main mechanism'],
+        weaknesses: ['Omitted the trade-off'],
+        followUpNeeded: true,
+        followUpReason: 'Explain the trade-off',
+        recommendedDifficulty: 'intermediate',
+        feedback: 'Partially correct answer.',
+      })
+    );
+    const res = await processConversation(
+      provider,
+      state,
+      'I would describe the mechanism and where it applies in this scenario in detail.'
+    );
+    assert.ok(res.evaluation, 'evaluation should be returned');
+    assert.equal(res.evaluation!.accuracy, 5);
+    assert.equal(res.evaluation!.relevance, 8);
+    assert.equal(res.evaluation!.completeness, 7);
+    assert.equal(res.evaluation!.communication, 7);
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
