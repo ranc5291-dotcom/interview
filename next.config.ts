@@ -7,6 +7,8 @@ const nextConfig: NextConfig = {
     "tesseract.js",
     "pdf2json",
     "mammoth",
+    "typescript",
+    "sql.js",
   ],
 };
 
