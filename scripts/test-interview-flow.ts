@@ -15,8 +15,11 @@ import {
   getStarterTemplateForLanguage,
   getActiveQuestion,
   topicToSections,
+  formatCodingDisplayTextForLanguage,
+  sectionForCodingLanguage,
   type PlannedQuestion,
 } from '../src/lib/interview/question-bank';
+import { hasSubstantiveCode } from '../src/lib/code/code-analysis';
 import {
   createInterviewState,
   generateGreeting,
@@ -631,6 +634,71 @@ async function runPlanTests() {
     }
     assert.deepEqual(ALL_STAGE_SEQUENCE, ['introduction', 'technical', 'coding', 'system_design', 'conclusion']);
   });
+
+  await test('staged coding questions keep the selected language across starter, label and section', () => {
+    const plan = ensureStagedPlan(
+      [
+        {
+          id: 'py-question',
+          section: 'python',
+          type: 'coding',
+          title: 'Two Sum',
+          prompt: 'Write two sum',
+          displayText: 'Write two sum\n\nLanguage: python',
+          difficulty: 'medium',
+          language: 'python',
+          starterCode: 'def two_sum(nums, target):\n    # TODO: implement\n    pass\n',
+        },
+      ] as PlannedQuestion[],
+      {
+        topic: 'Node.js',
+        mode: 'technical',
+        difficulty: 'intermediate',
+        programmingLanguage: 'javascript',
+        durationMinutes: 15,
+      }
+    );
+    const coding = plan.find((q) => q.id === 'py-question')!;
+    assert.equal(coding.language, 'javascript');
+    assert.equal(coding.section, sectionForCodingLanguage('javascript'));
+    assert.match(coding.starterCode || '', /TODO/i);
+    assert.ok(!/def two_sum/.test(coding.starterCode || ''), 'python starter must not survive when JavaScript is selected');
+    assert.match(coding.displayText, /Language: javascript/);
+    assert.ok(!/Language: python/.test(coding.displayText), 'question text must show the selected language');
+
+    const mismatched: PlannedQuestion = {
+      id: 'mismatch-legacy',
+      section: 'python',
+      type: 'coding',
+      title: 'Mismatch',
+      prompt: 'Solve it',
+      displayText: 'Solve it',
+      language: 'python',
+      starterCode: '# TODO: solve\ndef solve():\n    pass\n',
+    };
+    const jsStarter = getStarterTemplateForLanguage(mismatched, 'javascript');
+    assert.match(jsStarter, /TODO/i);
+    assert.ok(!/def solve\(/.test(jsStarter), 'starter must be regenerated in the requested language');
+
+    assert.equal(formatCodingDisplayTextForLanguage('Implement it', 'python'), 'Implement it\n\nLanguage: python');
+    assert.equal(
+      formatCodingDisplayTextForLanguage('Implement it\nLanguage: javascript', 'python'),
+      'Implement it\nLanguage: python'
+    );
+  });
+
+  await test('code analysis distinguishes real implementations from TODO starter skeletons', () => {
+    assert.equal(hasSubstantiveCode('# TODO: implement\ndef solve():\n    pass\n'), false);
+    assert.equal(hasSubstantiveCode('function twoSum(nums, target) {\n  // TODO\n  return null;\n}'), false);
+    assert.equal(hasSubstantiveCode('SELECT 1 AS todo;'), false);
+    assert.equal(hasSubstantiveCode(''), false);
+    assert.equal(
+      hasSubstantiveCode(
+        'function twoSum(nums, target) {\n  const seen = new Map();\n  for (let i = 0; i < nums.length; i++) {\n    const diff = target - nums[i];\n    if (seen.has(diff)) return [seen.get(diff), i];\n    seen.set(nums[i], i);\n  }\n  return [];\n}'
+      ),
+      true
+    );
+  });
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -1233,6 +1301,68 @@ async function runFlowTests() {
     const res = await processConversation(provider, greeting.updatedState, "Hi ZenNat, I'm doing well and ready to begin.");
     assert.equal(res.updatedState.phase, 'introduction');
     assert.ok(res.aiResponse.length > 0, 'fallback response must be spoken');
+  });
+
+  await test('submitting code asks the candidate to explain their own program before advancing', async () => {
+    const provider = new MockProvider();
+    let state = await advanceToStage(provider, baseConfig({ durationMinutes: 15 }), 'technical');
+    let res = await processConversation(provider, state, 'A complete answer covering mechanism and trade-offs.');
+    state = res.updatedState;
+    assert.equal(state.phase, 'coding');
+    assert.equal(state.currentQuestionIndex, 2);
+    const codingId = state.questionPlan[2].id;
+
+    const code =
+      'function twoSum(nums, target) {\n  const seen = new Map();\n  for (let i = 0; i < nums.length; i++) {\n    const diff = target - nums[i];\n    if (seen.has(diff)) return [seen.get(diff), i];\n    seen.set(nums[i], i);\n  }\n  return [];\n}';
+    const codeContext = {
+      questionId: codingId,
+      language: 'javascript',
+      code,
+      output: '[0, 1]',
+      status: 'success',
+    };
+
+    res = await processConversation(provider, state, 'I finished my solution.', undefined, {
+      ...codeContext,
+      submitted: true,
+    });
+    state = res.updatedState;
+
+    assert.equal(state.phase, 'coding', 'must stay on coding while asking about the submitted program');
+    assert.equal(state.currentQuestionIndex, 2);
+    assert.equal(state.attemptsOnCurrentQuestion, 0);
+    assert.equal(state.solvedQuestionIds.includes(codingId), false, 'not solved until the explanation is evaluated');
+    assert.ok(state.codeExplanationAskedIds?.includes(codingId));
+
+    const reviewPrompt = provider.interviewerPrompts().at(-1)!;
+    assert.ok(reviewPrompt.includes('CODE UNDER REVIEW'), 'interviewer must see the submitted program');
+    assert.ok(reviewPrompt.includes('twoSum'), 'interviewer must see the actual function name');
+    assert.ok(reviewPrompt.includes('(action: "code_review")'), 'must use the code-understanding action');
+    assert.ok(
+      reviewPrompt.includes('why they chose that approach') ||
+        reviewPrompt.includes('complexity') ||
+        reviewPrompt.includes('edge case'),
+      'interviewer must be instructed to probe implementation understanding'
+    );
+    assert.ok(
+      provider.userLog.some(
+        (u) => u.includes('SUBMITTED CODE / PROGRAM UNDER DISCUSSION') && u.includes('twoSum')
+      ),
+      'evaluator must also see the submitted code'
+    );
+
+    // Candidate explains the code correctly -> passes and advances to system design.
+    res = await processConversation(
+      provider,
+      state,
+      'I used a hash map of value to index so each complement lookup is O(1), giving O(n) time and O(n) space. The empty-result return handles inputs with no pair.',
+      undefined,
+      { ...codeContext, submitted: false }
+    );
+    state = res.updatedState;
+    assert.equal(state.phase, 'system_design');
+    assert.equal(state.currentQuestionIndex, 3);
+    assert.equal(state.solvedQuestionIds.includes(codingId), true);
   });
 
   await test('evaluator accepts descriptive or numeric-string scores without defaulting to 5', async () => {
